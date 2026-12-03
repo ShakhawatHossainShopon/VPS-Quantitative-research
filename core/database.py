@@ -78,10 +78,28 @@ def init_db() -> None:
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS sentinel_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_active_ts REAL,
+                outage_start_ts REAL,
+                last_sleep_reason TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             INSERT OR IGNORE INTO vps_state (id, mode, status, updated_at)
             VALUES (1, ?, 'ONLINE', ?)
             """,
             (initial_mode, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO sentinel_meta (id, last_active_ts, outage_start_ts, last_sleep_reason, updated_at)
+            VALUES (1, NULL, NULL, NULL, ?)
+            """,
+            (now_iso,),
         )
         prune_downtime_logs(conn, max_rows=10)
     logger.info("SQLite WAL database initialized at %s", settings.DB_PATH)

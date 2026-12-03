@@ -158,3 +158,44 @@ def get_downtime_logs(limit: int = 10) -> List[Dict[str, Any]]:
             (min(limit, 10),),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_sentinel_meta() -> Dict[str, Any]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM sentinel_meta WHERE id = 1").fetchone()
+        if not row:
+            return {
+                "last_active_ts": None,
+                "outage_start_ts": None,
+                "last_sleep_reason": None,
+                "updated_at": None,
+            }
+        return dict(row)
+
+
+def update_sentinel_meta(
+    *,
+    last_active_ts: Any = ...,
+    outage_start_ts: Any = ...,
+    last_sleep_reason: Any = ...,
+) -> Dict[str, Any]:
+    cur = get_sentinel_meta()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_active = cur["last_active_ts"] if last_active_ts is ... else last_active_ts
+    new_outage = cur["outage_start_ts"] if outage_start_ts is ... else outage_start_ts
+    new_reason = cur["last_sleep_reason"] if last_sleep_reason is ... else last_sleep_reason
+
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO sentinel_meta (id, last_active_ts, outage_start_ts, last_sleep_reason, updated_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                last_active_ts=excluded.last_active_ts,
+                outage_start_ts=excluded.outage_start_ts,
+                last_sleep_reason=excluded.last_sleep_reason,
+                updated_at=excluded.updated_at
+            """,
+            (new_active, new_outage, new_reason, now_iso),
+        )
+    return get_sentinel_meta()
