@@ -21,6 +21,8 @@ def get_health() -> Dict[str, Any]:
 def get_status() -> Dict[str, Any]:
     state = vps_model.get_vps_state()
     power = power_service.get_power_telemetry()
+    system_health = power_service.get_system_health()
+    meta = vps_model.get_sentinel_meta()
     account = state.get("account")
     if account is None:
         try:
@@ -32,11 +34,14 @@ def get_status() -> Dict[str, Any]:
         "success": True,
         "data": {
             "vps_status": state.get("status", "ONLINE"),
+            "state_code": meta.get("state_code", "ACTIVE"),
             "vps_mode": state.get("mode"),
+            "lid_state": meta.get("lid_state", "UNKNOWN"),
             "last_sync_at": state.get("last_sync_at"),
             "last_sync_ok": state.get("last_sync_ok"),
             "last_sync_error": state.get("last_sync_error"),
             "power": power,
+            "system_health": system_health,
             "account": account,
             "positions_count": len(state.get("positions") or []),
             "downtime_logs": vps_model.get_downtime_logs(limit=10),

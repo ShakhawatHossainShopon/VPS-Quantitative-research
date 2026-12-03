@@ -83,10 +83,26 @@ def init_db() -> None:
                 last_active_ts REAL,
                 outage_start_ts REAL,
                 last_sleep_reason TEXT,
+                lid_state TEXT DEFAULT 'UNKNOWN',
+                sentinel_started_ts REAL,
+                continuous_start_ts REAL,
+                state_code TEXT DEFAULT 'ACTIVE',
                 updated_at TEXT NOT NULL
             )
             """
         )
+        # Safe idempotent migration for existing vps.db files
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(sentinel_meta)").fetchall()
+        }
+        for col_name, col_def in (
+            ("lid_state", "TEXT DEFAULT 'UNKNOWN'"),
+            ("sentinel_started_ts", "REAL"),
+            ("continuous_start_ts", "REAL"),
+            ("state_code", "TEXT DEFAULT 'ACTIVE'"),
+        ):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE sentinel_meta ADD COLUMN {col_name} {col_def}")
         conn.execute(
             """
             INSERT OR IGNORE INTO vps_state (id, mode, status, updated_at)
@@ -96,8 +112,8 @@ def init_db() -> None:
         )
         conn.execute(
             """
-            INSERT OR IGNORE INTO sentinel_meta (id, last_active_ts, outage_start_ts, last_sleep_reason, updated_at)
-            VALUES (1, NULL, NULL, NULL, ?)
+            INSERT OR IGNORE INTO sentinel_meta (id, last_active_ts, outage_start_ts, last_sleep_reason, lid_state, state_code, updated_at)
+            VALUES (1, NULL, NULL, NULL, 'UNKNOWN', 'ACTIVE', ?)
             """,
             (now_iso,),
         )

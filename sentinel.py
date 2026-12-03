@@ -3,18 +3,22 @@ MT5 Personal VPS — Autonomous 24/7 & Scheduled (11AM-8PM BDT) Sentinel
 ----------------------------------------------------------------------
 Self-healing supervisor running independently via Windows Task Scheduler:
   1. Enforces Lenovo Battery Conservation Mode & AC/RTC Windows power locks.
-  2. Computes & records any prior offline/downtime gap on boot/wake.
-  3. Ordered launch & auto-heal: MetaTrader 5 (terminal64.exe) FIRST -> main.py SECOND.
-  4. Honors remote vps_mode (SCHEDULED_11_20 vs FULL_24_7) in Bangladesh Time (UTC+6),
+  2. Runs a lightweight Win32 RegisterPowerSettingNotification listener for
+     GUID_LIDSWITCH_STATE_CHANGE and persists live lid_state (OPEN/CLOSED) in SQLite.
+  3. Tracks sentinel_started_ts, continuous_start_ts, state_code, and prior downtime.
+  4. Ordered launch & auto-heal: MetaTrader 5 (terminal64.exe) FIRST -> main.py SECOND.
+  5. Honors remote vps_mode (SCHEDULED_11_20 vs FULL_24_7) in Bangladesh Time (UTC+6),
      entering S3 Deep Sleep at 20:00 BDT with a hardware RTC Wake Timer for 10:59 AM BDT.
-  5. Power-Outage loop: 5s debounce -> S3 Deep Sleep with 5-minute RTC Wake Timer ->
+  6. Power-Outage loop: 5s debounce -> S3 Deep Sleep with 5-minute RTC Wake Timer ->
      instant silent wake check -> auto-recover when AC returns or safe shutdown at <=15% battery.
 """
 
 import ctypes
+from ctypes import wintypes
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +47,10 @@ POWER_OUTAGE_WAKE_SECONDS = 300  # 5 minutes
 CRITICAL_BATTERY_PERCENT = 15
 LOCAL_HEALTH_URL = f"http://{settings.HOST}:{settings.PORT}/api/vps/health"
 
+WM_POWERBROADCAST = 0x0218
+PBT_POWERSETTINGCHANGE = 0x8013
+DEVICE_NOTIFY_WINDOW_HANDLE = 0
+
 
 # ---------- Win32 Structs & Helpers ----------
 class SYSTEM_POWER_STATUS(ctypes.Structure):
@@ -66,6 +74,125 @@ class TOKEN_PRIVILEGES(ctypes.Structure):
         ("Luid", LUID),
         ("Attributes", ctypes.c_uint32),
     ]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+# {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}
+GUID_LIDSWITCH_STATE_CHANGE = GUID(
+    0xBA3E0F4D, 0xB817, 0x4094, (ctypes.c_ubyte * 8)(0xA2, 0xD1, 0xD5, 0x63, 0x79, 0xE6, 0xA0, 0xF3)
+)
+
+
+class POWERBROADCAST_SETTING(ctypes.Structure):
+    _fields_ = [
+        ("PowerSetting", GUID),
+        ("DataLength", wintypes.DWORD),
+        ("Data", ctypes.c_ubyte * 4),
+    ]
+
+
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HANDLE),
+        ("hIcon", wintypes.HANDLE),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HANDLE),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+def start_lid_switch_listener() -> threading.Thread:
+    """
+    Runs a dedicated daemon thread listening for Win32 GUID_LIDSWITCH_STATE_CHANGE
+    and persisting live lid_state ('OPEN' / 'CLOSED') into SQLite sentinel_meta.
+    """
+    def _listener_loop() -> None:
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = LRESULT
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HANDLE, wintypes.HANDLE, wintypes.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.RegisterPowerSettingNotification.argtypes = [wintypes.HANDLE, ctypes.POINTER(GUID), wintypes.DWORD]
+            user32.RegisterPowerSettingNotification.restype = wintypes.HANDLE
+            user32.UnregisterPowerSettingNotification.argtypes = [wintypes.HANDLE]
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = wintypes.BOOL
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HANDLE
+
+            def _wnd_proc(hwnd, msg, wparam, lparam):
+                if msg == WM_POWERBROADCAST and wparam == PBT_POWERSETTINGCHANGE and lparam:
+                    try:
+                        pbs = ctypes.cast(lparam, ctypes.POINTER(POWERBROADCAST_SETTING)).contents
+                        val = int(pbs.Data[0])
+                        lid_str = "OPEN" if val == 1 else "CLOSED"
+                        vps_model.update_sentinel_meta(lid_state=lid_str)
+                        logger.info("Win32 Lid Switch event received -> lid_state=%s", lid_str)
+                    except Exception as exc:
+                        logger.warning("Lid switch callback error: %s", exc)
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            proc_ref = WNDPROC(_wnd_proc)
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"MT5VpsLidListener_{os.getpid()}"
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = proc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            user32.RegisterClassW(ctypes.byref(wc))
+
+            hwnd = user32.CreateWindowExW(0, cls_name, "MT5VpsLidListener", 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                logger.warning("Lid listener CreateWindowExW failed: err=%s", ctypes.get_last_error())
+                return
+
+            hnotify = user32.RegisterPowerSettingNotification(
+                hwnd, ctypes.byref(GUID_LIDSWITCH_STATE_CHANGE), DEVICE_NOTIFY_WINDOW_HANDLE
+            )
+            if not hnotify:
+                logger.warning("RegisterPowerSettingNotification failed: err=%s", ctypes.get_last_error())
+                user32.DestroyWindow(hwnd)
+                return
+
+            logger.info("Win32 GUID_LIDSWITCH_STATE_CHANGE listener registered cleanly")
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), hwnd, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+
+            user32.UnregisterPowerSettingNotification(hnotify)
+            user32.DestroyWindow(hwnd)
+        except Exception as exc:
+            logger.warning("Lid switch listener thread error: %s", exc)
+
+    t = threading.Thread(target=_listener_loop, name="win32-lid-listener", daemon=True)
+    t.start()
+    return t
 
 
 def get_win32_power_status() -> Tuple[int, int]:
@@ -233,7 +360,7 @@ class VpsSentinel:
 
         for _ in range(25):
             if self.is_mt5_running():
-                time.sleep(4)  # allow MT5 IPC & broker socket warm-up
+                time.sleep(4)
                 logger.info("MetaTrader 5 running and initialized")
                 return True
             time.sleep(1)
@@ -244,7 +371,6 @@ class VpsSentinel:
         if self.is_backend_healthy():
             return True
         if self.is_backend_process_running():
-            # Give existing starting process a moment
             for _ in range(8):
                 if self.is_backend_healthy():
                     return True
@@ -337,16 +463,21 @@ class VpsSentinel:
             time.sleep(2)
         return False
 
-    def push_sentinel_status(self, vps_status: str, extra: Optional[dict] = None) -> bool:
+    def push_sentinel_status(self, vps_status: str, state_code: str, extra: Optional[dict] = None) -> bool:
         if not settings.API_BASE_URL or not settings.VPS_API_KEY:
             return False
         local_state = vps_model.get_vps_state()
         power = power_service.get_power_telemetry()
+        system_health = power_service.get_system_health()
+        meta = vps_model.get_sentinel_meta()
         payload = {
             "vps_status": vps_status,
+            "state_code": state_code,
             "vps_mode": local_state["mode"],
+            "lid_state": meta.get("lid_state") or "UNKNOWN",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "power": power,
+            "system_health": system_health,
             "downtime_logs": vps_model.get_downtime_logs(limit=10),
         }
         if extra:
@@ -358,7 +489,7 @@ class VpsSentinel:
                 headers=self._headers(),
                 timeout=8,
             )
-            logger.info("Pushed sentinel status '%s' -> HTTP %s", vps_status, resp.status_code)
+            logger.info("Pushed sentinel status '%s' (state_code=%s) -> HTTP %s", vps_status, state_code, resp.status_code)
             return resp.status_code == 200
         except Exception as exc:
             logger.warning("Best-effort push '%s' failed: %s", vps_status, exc)
@@ -388,19 +519,25 @@ class VpsSentinel:
         if last_ts is not None:
             gap = int(now_ts - float(last_ts))
             if gap >= 60:
-                reason = meta.get("last_sleep_reason") or "UNEXPECTED_OFFLINE"
+                reason = meta.get("last_sleep_reason") or "OFFLINE_GAP"
                 started_iso = datetime.fromtimestamp(float(last_ts), tz=timezone.utc).isoformat()
                 ended_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
                 vps_model.add_downtime_log(started_iso, ended_iso, gap, reason)
                 logger.info("Recorded prior downtime on startup: %ss (%s)", gap, reason)
-        vps_model.update_sentinel_meta(last_active_ts=now_ts, outage_start_ts=None, last_sleep_reason=None)
+        vps_model.update_sentinel_meta(
+            last_active_ts=now_ts,
+            outage_start_ts=None,
+            last_sleep_reason=None,
+            sentinel_started_ts=now_ts,
+            continuous_start_ts=now_ts,
+            state_code="ACTIVE",
+        )
 
     # --- Schedule Window (11:00 AM - 8:00 PM BDT) ---
     def should_night_sleep(self, mode: str) -> Tuple[bool, Optional[datetime]]:
         if mode != "SCHEDULED_11_20":
             return False, None
         now_bdt = datetime.now(BDT)
-        # Active window: 10:58 AM <= BDT < 20:00 PM (8:00 PM)
         if now_bdt.hour >= 20:
             next_wake = (now_bdt + timedelta(days=1)).replace(hour=10, minute=59, second=0, microsecond=0)
             return True, next_wake
@@ -418,7 +555,8 @@ class VpsSentinel:
             next_wake_bdt.strftime("%Y-%m-%d %H:%M"),
             sleep_seconds,
         )
-        self.push_sentinel_status("NIGHT_SLEEP", extra={"next_wake_iso": next_wake_bdt.isoformat()})
+        vps_model.update_sentinel_meta(state_code="NIGHT_SLEEP", last_sleep_reason="NIGHT_SLEEP")
+        self.push_sentinel_status("NIGHT_SLEEP", "NIGHT_SLEEP", extra={"next_wake_iso": next_wake_bdt.isoformat()})
         self.stop_backend()
         self.stop_mt5()
         sleep_start = time.time()
@@ -426,7 +564,6 @@ class VpsSentinel:
 
         enter_s3_with_rtc_wake(sleep_seconds, "NIGHT_SLEEP")
 
-        # Woke up!
         wake_ts = time.time()
         apply_power_locks()
         gap = int(wake_ts - sleep_start)
@@ -437,21 +574,25 @@ class VpsSentinel:
                 gap,
                 "NIGHT_SLEEP",
             )
-        vps_model.update_sentinel_meta(last_active_ts=wake_ts, last_sleep_reason=None)
+        vps_model.update_sentinel_meta(
+            last_active_ts=wake_ts,
+            last_sleep_reason=None,
+            continuous_start_ts=wake_ts,
+            state_code="ACTIVE",
+        )
         self.wait_for_internet(max_seconds=45)
 
     # --- Power-Outage S3 + 5-Min RTC Wake Loop ---
     def handle_low_battery_shutdown(self) -> None:
         logger.critical("CRITICAL LOW BATTERY (<=%s%%) on DC! Initiating safe shutdown...", CRITICAL_BATTERY_PERCENT)
-        vps_model.update_sentinel_meta(last_sleep_reason="LOW_BATTERY_SHUTDOWN")
-        self.push_sentinel_status("LOW_BATTERY_SHUTDOWN", extra={"action_required": True})
+        vps_model.update_sentinel_meta(last_sleep_reason="LOW_BATTERY_SHUTDOWN", state_code="LOW_BATTERY_SHUTDOWN")
+        self.push_sentinel_status("LOW_BATTERY_SHUTDOWN", "LOW_BATTERY_SHUTDOWN", extra={"action_required": True})
         self.stop_backend()
         self.stop_mt5()
         run_hidden(["shutdown", "/s", "/t", "5", "/c", "MT5 Personal VPS: Critical low battery safe shutdown"])
         sys.exit(0)
 
     def handle_power_outage(self) -> None:
-        # 5-second debounce to ignore brief flickers
         logger.warning("AC power drop detected; running 5-second debounce...")
         time.sleep(5)
         ac, pct = get_win32_power_status()
@@ -461,9 +602,14 @@ class VpsSentinel:
 
         meta = vps_model.get_sentinel_meta()
         outage_start = meta.get("outage_start_ts") or time.time()
-        vps_model.update_sentinel_meta(outage_start_ts=outage_start, last_sleep_reason="POWER_OUTAGE")
-        logger.warning("Confirmed AC power outage (Battery=%s%%). Stopping services and entering S3 RTC loop.", pct)
+        vps_model.update_sentinel_meta(
+            outage_start_ts=outage_start,
+            last_sleep_reason="POWER_CUT_SLEEP",
+            state_code="POWER_CUT_SLEEP",
+        )
+        logger.warning("Confirmed AC power outage (Battery=%s%%). Pushing POWER_CUT_SLEEP and entering S3 RTC loop.", pct)
 
+        self.push_sentinel_status("POWER_CUT_SLEEP", "POWER_CUT_SLEEP")
         self.stop_backend()
         self.stop_mt5()
 
@@ -473,11 +619,9 @@ class VpsSentinel:
                 break
             if pct != 255 and pct <= CRITICAL_BATTERY_PERCENT:
                 self.handle_low_battery_shutdown()
-            # Arm +5-minute RTC wake timer and enter S3 Deep Sleep
-            slept = enter_s3_with_rtc_wake(POWER_OUTAGE_WAKE_SECONDS, f"POWER_OUTAGE(bat={pct}%)")
+            slept = enter_s3_with_rtc_wake(POWER_OUTAGE_WAKE_SECONDS, f"POWER_CUT_SLEEP(bat={pct}%)")
             if not slept:
                 time.sleep(30)
-            # Silent wake check within 1s
             ac_after, pct_after = get_win32_power_status()
             logger.info("Silent RTC wake power check: AC=%s, Battery=%s%%", ac_after, pct_after)
             if ac_after == 1:
@@ -485,7 +629,6 @@ class VpsSentinel:
             if pct_after != 255 and pct_after <= CRITICAL_BATTERY_PERCENT:
                 self.handle_low_battery_shutdown()
 
-        # Electricity returned!
         wake_ts = time.time()
         downtime_sec = max(0, int(wake_ts - float(outage_start)))
         logger.info("AC electricity RETURNED after %ss! Re-applying power locks & recovering stack...", downtime_sec)
@@ -494,18 +637,25 @@ class VpsSentinel:
             datetime.fromtimestamp(float(outage_start), tz=timezone.utc).isoformat(),
             datetime.fromtimestamp(wake_ts, tz=timezone.utc).isoformat(),
             downtime_sec,
-            "POWER_OUTAGE",
+            "POWER_CUT_SLEEP",
         )
-        vps_model.update_sentinel_meta(last_active_ts=wake_ts, outage_start_ts=None, last_sleep_reason=None)
+        vps_model.update_sentinel_meta(
+            last_active_ts=wake_ts,
+            outage_start_ts=None,
+            last_sleep_reason=None,
+            continuous_start_ts=wake_ts,
+            state_code="ACTIVE",
+        )
 
         inet_ok = self.wait_for_internet(max_seconds=45)
         logger.info("Post-outage Wi-Fi/internet check: %s", inet_ok)
         self.ensure_ordered_stack()
-        self.push_sentinel_status("ONLINE")
+        self.push_sentinel_status("ONLINE", "ACTIVE")
 
     # --- Main Forever Loop ---
     def run_forever(self) -> None:
         init_db()
+        start_lid_switch_listener()
         apply_power_locks()
         self.record_prior_downtime_on_boot()
         self.wait_for_internet(max_seconds=20)
@@ -515,26 +665,22 @@ class VpsSentinel:
 
         while True:
             try:
-                # 1. Check AC Power every 2s
                 ac, pct = get_win32_power_status()
                 if ac == 0:
                     self.handle_power_outage()
                     continue
 
-                # 2. Check Operating Mode & BDT Schedule Window
                 mode = self.sync_remote_mode_if_needed()
                 go_sleep, next_wake = self.should_night_sleep(mode)
                 if go_sleep and next_wake is not None:
                     self.handle_night_sleep(next_wake)
                     continue
 
-                # 3. Ensure Ordered Stack (MT5 FIRST -> main.py SECOND) & Auto-Heal
                 self.ensure_ordered_stack()
 
-                # 4. Update last_active_ts every 5 seconds
                 now_ts = time.time()
                 if (now_ts - self._last_active_write) >= 5.0:
-                    vps_model.update_sentinel_meta(last_active_ts=now_ts, outage_start_ts=None)
+                    vps_model.update_sentinel_meta(last_active_ts=now_ts, outage_start_ts=None, state_code="ACTIVE")
                     self._last_active_write = now_ts
 
             except Exception as exc:

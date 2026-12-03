@@ -40,11 +40,34 @@ class SyncService:
             "X-VPS-Key": settings.VPS_API_KEY,
         }
 
+    def _build_minimal_mt5_connection(self, account: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not account:
+            return {
+                "connected": False,
+                "login_masked": None,
+                "server": None,
+                "account_category": None,
+                "is_cent": None,
+                "account_unit": None,
+                "symbol_suffix": None,
+            }
+        return {
+            "connected": bool(account.get("connected")),
+            "login_masked": account.get("login_masked"),
+            "server": account.get("server"),
+            "account_category": account.get("account_category"),
+            "is_cent": bool(account.get("is_cent")),
+            "account_unit": account.get("account_unit"),
+            "symbol_suffix": account.get("symbol_suffix"),
+        }
+
     def sync_once(self) -> Dict[str, Any]:
         self._tick_count += 1
         now_iso = datetime.now(timezone.utc).isoformat()
         power = power_service.get_power_telemetry()
+        system_health = power_service.get_system_health()
         local_state = vps_model.get_vps_state()
+        meta = vps_model.get_sentinel_meta()
 
         account = None
         positions: List[Dict[str, Any]] = []
@@ -54,7 +77,6 @@ class SyncService:
         try:
             account = mt5_service.get_account_info()
             positions = mt5_service.get_positions()
-            # Push symbols on first sync and every 30 seconds thereafter
             if self._tick_count == 1 or (time.time() - self._last_symbols_sync) >= 30:
                 symbols = mt5_service.get_symbols(limit=120)
                 self._last_symbols_sync = time.time()
@@ -62,11 +84,17 @@ class SyncService:
             mt5_error = str(exc)
             logger.warning("MT5 telemetry error during sync: %s", exc)
 
+        mt5_connection = self._build_minimal_mt5_connection(account)
+
         payload: Dict[str, Any] = {
             "vps_status": "ONLINE",
+            "state_code": "ACTIVE",
             "vps_mode": local_state["mode"],
             "timestamp": now_iso,
+            "lid_state": meta.get("lid_state") or power.get("lid_state") or "UNKNOWN",
             "power": power,
+            "system_health": system_health,
+            "mt5_connection": mt5_connection,
             "account": account,
             "positions": positions,
             "mt5_error": mt5_error,

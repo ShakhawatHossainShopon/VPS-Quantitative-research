@@ -168,9 +168,18 @@ def get_sentinel_meta() -> Dict[str, Any]:
                 "last_active_ts": None,
                 "outage_start_ts": None,
                 "last_sleep_reason": None,
+                "lid_state": "UNKNOWN",
+                "sentinel_started_ts": None,
+                "continuous_start_ts": None,
+                "state_code": "ACTIVE",
                 "updated_at": None,
             }
-        return dict(row)
+        data = dict(row)
+        data.setdefault("lid_state", "UNKNOWN")
+        data.setdefault("sentinel_started_ts", None)
+        data.setdefault("continuous_start_ts", None)
+        data.setdefault("state_code", "ACTIVE")
+        return data
 
 
 def update_sentinel_meta(
@@ -178,24 +187,48 @@ def update_sentinel_meta(
     last_active_ts: Any = ...,
     outage_start_ts: Any = ...,
     last_sleep_reason: Any = ...,
+    lid_state: Any = ...,
+    sentinel_started_ts: Any = ...,
+    continuous_start_ts: Any = ...,
+    state_code: Any = ...,
 ) -> Dict[str, Any]:
     cur = get_sentinel_meta()
     now_iso = datetime.now(timezone.utc).isoformat()
     new_active = cur["last_active_ts"] if last_active_ts is ... else last_active_ts
     new_outage = cur["outage_start_ts"] if outage_start_ts is ... else outage_start_ts
     new_reason = cur["last_sleep_reason"] if last_sleep_reason is ... else last_sleep_reason
+    new_lid = cur.get("lid_state", "UNKNOWN") if lid_state is ... else lid_state
+    new_sent_start = cur.get("sentinel_started_ts") if sentinel_started_ts is ... else sentinel_started_ts
+    new_cont_start = cur.get("continuous_start_ts") if continuous_start_ts is ... else continuous_start_ts
+    new_state_code = cur.get("state_code", "ACTIVE") if state_code is ... else state_code
 
     with get_connection() as conn:
         conn.execute(
             """
-            INSERT INTO sentinel_meta (id, last_active_ts, outage_start_ts, last_sleep_reason, updated_at)
-            VALUES (1, ?, ?, ?, ?)
+            INSERT INTO sentinel_meta (
+                id, last_active_ts, outage_start_ts, last_sleep_reason,
+                lid_state, sentinel_started_ts, continuous_start_ts, state_code, updated_at
+            )
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 last_active_ts=excluded.last_active_ts,
                 outage_start_ts=excluded.outage_start_ts,
                 last_sleep_reason=excluded.last_sleep_reason,
+                lid_state=excluded.lid_state,
+                sentinel_started_ts=excluded.sentinel_started_ts,
+                continuous_start_ts=excluded.continuous_start_ts,
+                state_code=excluded.state_code,
                 updated_at=excluded.updated_at
             """,
-            (new_active, new_outage, new_reason, now_iso),
+            (
+                new_active,
+                new_outage,
+                new_reason,
+                new_lid,
+                new_sent_start,
+                new_cont_start,
+                new_state_code,
+                now_iso,
+            ),
         )
     return get_sentinel_meta()
