@@ -37,6 +37,7 @@ def get_vps_state() -> Dict[str, Any]:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
         data = dict(row)
+        data["mode"] = settings.normalize_mode(data.get("mode", "SCHEDULED_12_20"))
         data["last_sync_ok"] = bool(data.get("last_sync_ok"))
         data["ac_online"] = None if data["ac_online"] is None else bool(data["ac_online"])
         data["charging"] = None if data["charging"] is None else bool(data["charging"])
@@ -68,7 +69,7 @@ def upsert_vps_state(
     current = get_vps_state()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    new_mode = mode if mode in settings.VALID_MODES else current["mode"]
+    new_mode = settings.normalize_mode(mode) if mode is not None else settings.normalize_mode(current["mode"])
     new_status = status if status is not None else current["status"]
     new_last_sync_at = last_sync_at if last_sync_at is not None else current["last_sync_at"]
     new_last_sync_ok = int(last_sync_ok) if last_sync_ok is not None else int(current["last_sync_ok"])
@@ -128,9 +129,10 @@ def upsert_vps_state(
 
 
 def set_vps_mode(mode: str) -> Dict[str, Any]:
-    if mode not in settings.VALID_MODES:
+    norm = settings.normalize_mode(mode)
+    if (mode or "").strip().upper() not in ("SCHEDULED_12_20", "SCHEDULED_11_20", "FULL_24_7"):
         raise ValueError(f"Invalid mode '{mode}'. Expected one of {settings.VALID_MODES}")
-    return upsert_vps_state(mode=mode)
+    return upsert_vps_state(mode=norm)
 
 
 def add_downtime_log(

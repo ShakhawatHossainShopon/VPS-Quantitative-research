@@ -39,6 +39,8 @@ class PowerService:
             "wifi_ssid": None,
             "wifi_signal_pct": None,
             "net_latency_ms": None,
+            "charge_rate_mw": 0,
+            "wmi_charging": None,
         }
 
     def enable_conservation_mode(self) -> Tuple[bool, str]:
@@ -188,6 +190,19 @@ class PowerService:
                 continue
         return None
 
+    def _query_wmi_battery_rate(self) -> Tuple[int, Optional[bool]]:
+        ps = (
+            "$b = Get-CimInstance -Namespace root\\wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($b) { @{ cr = [int]$b.ChargeRate; chg = [bool]$b.Charging } | ConvertTo-Json -Compress }"
+        )
+        data = self._run_ps_json(ps, timeout=6)
+        if isinstance(data, dict):
+            try:
+                return max(0, int(data.get("cr") or 0)), bool(data.get("chg"))
+            except Exception:
+                pass
+        return 0, None
+
     def _refresh_slow_sensors(self) -> Dict[str, Any]:
         now = time.time()
         if (now - self._slow_sensors_cache["ts"]) < 15 and self._slow_sensors_cache["ts"] > 0:
@@ -196,6 +211,7 @@ class PowerService:
         cpu_temp = self._query_cpu_temp()
         wifi_ssid, wifi_sig = self._query_wifi()
         net_lat = self._query_net_latency()
+        charge_rate_mw, wmi_charging = self._query_wmi_battery_rate()
 
         self._slow_sensors_cache = {
             "ts": now,
@@ -203,6 +219,8 @@ class PowerService:
             "wifi_ssid": wifi_ssid,
             "wifi_signal_pct": wifi_sig,
             "net_latency_ms": net_lat,
+            "charge_rate_mw": charge_rate_mw,
+            "wmi_charging": wmi_charging,
         }
         return self._slow_sensors_cache
 
@@ -239,7 +257,25 @@ class PowerService:
                 charging = bool(bat.power_plugged and (bat.secsleft not in (psutil.POWER_TIME_UNLIMITED,)))
 
             bh = self._refresh_battery_health()
+            slow = self._refresh_slow_sensors()
             meta = vps_model.get_sentinel_meta()
+            lid_state = meta.get("lid_state") or "UNKNOWN"
+            cpu_pct = round(float(psutil.cpu_percent(interval=None)), 1)
+
+            if slow.get("wmi_charging") is not None:
+                charging = bool(slow["wmi_charging"])
+
+            # Load-Calibrated Wall Power Estimator (Lenovo E40-70)
+            if ac_online is False:
+                estimated_watts = 0.0
+            else:
+                watts = 7.5 + (cpu_pct / 100.0) * 14.0
+                if lid_state == "OPEN":
+                    watts += 3.5
+                if charging:
+                    cr_mw = int(slow.get("charge_rate_mw") or 0)
+                    watts += (cr_mw / 1000.0) if cr_mw > 0 else 15.0
+                estimated_watts = round(watts, 1)
 
             return {
                 "battery_percent": battery_percent,
@@ -249,9 +285,11 @@ class PowerService:
                 "battery_health_pct": bh["battery_health_pct"],
                 "designed_capacity_mwh": bh["designed_capacity_mwh"],
                 "full_charged_capacity_mwh": bh["full_charged_capacity_mwh"],
-                "lid_state": meta.get("lid_state") or "UNKNOWN",
+                "lid_state": lid_state,
+                "estimated_watts": estimated_watts,
+                "power_source": "Load-Calibrated",
                 "uptime_seconds": windows_uptime_sec,
-                "cpu_percent": round(float(psutil.cpu_percent(interval=None)), 1),
+                "cpu_percent": cpu_pct,
                 "ram_percent": round(float(psutil.virtual_memory().percent), 1),
             }
 

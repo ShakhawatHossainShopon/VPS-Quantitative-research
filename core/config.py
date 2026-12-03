@@ -16,11 +16,21 @@ class Settings:
     API_BASE_URL: str = os.getenv("API_BASE_URL", "https://trade.ponnostack.shop/api").rstrip("/")
     VPS_API_KEY: str = os.getenv("VPS_API_KEY", "")
     SYNC_INTERVAL: int = max(1, int(os.getenv("SYNC_INTERVAL", "3")))
-    VPS_MODE: str = os.getenv("VPS_MODE", "SCHEDULED_11_20")
     HOST: str = os.getenv("HOST", "127.0.0.1")
     PORT: int = int(os.getenv("PORT", "5000"))
 
-    VALID_MODES = ("SCHEDULED_11_20", "FULL_24_7")
+    VALID_MODES = ("SCHEDULED_12_20", "FULL_24_7")
+
+    @classmethod
+    def normalize_mode(cls, mode: str) -> str:
+        m = (mode or "").strip().upper()
+        if m in ("SCHEDULED_11_20", "SCHEDULED_12_20"):
+            return "SCHEDULED_12_20"
+        if m == "FULL_24_7":
+            return "FULL_24_7"
+        return "SCHEDULED_12_20"
+
+    VPS_MODE: str = normalize_mode.__func__(None, os.getenv("VPS_MODE", "SCHEDULED_12_20"))  # type: ignore
 
 
 settings = Settings()

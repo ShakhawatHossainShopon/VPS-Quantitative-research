@@ -122,9 +122,11 @@ class SyncService:
                         resp_data = body.get("data") or {}
                         pending_commands = resp_data.get("pending_commands") or []
                         remote_mode = resp_data.get("vps_mode")
-                        if remote_mode in settings.VALID_MODES and remote_mode != local_state["mode"]:
-                            vps_model.set_vps_mode(remote_mode)
-                            logger.info("Synced remote mode change -> %s", remote_mode)
+                        if remote_mode:
+                            norm_remote = settings.normalize_mode(remote_mode)
+                            if norm_remote != settings.normalize_mode(local_state["mode"]):
+                                vps_model.set_vps_mode(norm_remote)
+                                logger.info("Synced remote mode change -> %s", norm_remote)
                     else:
                         sync_error = body.get("message") or "Remote sync rejected"
                 else:

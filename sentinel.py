@@ -496,17 +496,19 @@ class VpsSentinel:
             return False
 
     def sync_remote_mode_if_needed(self) -> str:
-        local_mode = vps_model.get_vps_state()["mode"]
+        local_mode = settings.normalize_mode(vps_model.get_vps_state()["mode"])
         if (time.time() - self._last_remote_mode_poll) >= 15:
             self._last_remote_mode_poll = time.time()
             try:
                 r = self._session.get(f"{settings.API_BASE_URL}/vps/status", timeout=5)
                 if r.status_code == 200:
-                    remote_mode = ((r.json().get("data") or {}).get("vps_mode") or "").upper()
-                    if remote_mode in settings.VALID_MODES and remote_mode != local_mode:
-                        vps_model.set_vps_mode(remote_mode)
-                        logger.info("Adopted remote vps_mode -> %s", remote_mode)
-                        return remote_mode
+                    remote_raw = ((r.json().get("data") or {}).get("vps_mode") or "").upper()
+                    if remote_raw in ("SCHEDULED_12_20", "SCHEDULED_11_20", "FULL_24_7"):
+                        remote_mode = settings.normalize_mode(remote_raw)
+                        if remote_mode != local_mode:
+                            vps_model.set_vps_mode(remote_mode)
+                            logger.info("Adopted remote vps_mode -> %s", remote_mode)
+                            return remote_mode
             except Exception:
                 pass
         return local_mode
@@ -533,16 +535,16 @@ class VpsSentinel:
             state_code="ACTIVE",
         )
 
-    # --- Schedule Window (11:00 AM - 8:00 PM BDT) ---
+    # --- Schedule Window (Exact 8 Hours: 12:00 PM - 8:00 PM BDT) ---
     def should_night_sleep(self, mode: str) -> Tuple[bool, Optional[datetime]]:
-        if mode != "SCHEDULED_11_20":
+        if settings.normalize_mode(mode) != "SCHEDULED_12_20":
             return False, None
         now_bdt = datetime.now(BDT)
         if now_bdt.hour >= 20:
-            next_wake = (now_bdt + timedelta(days=1)).replace(hour=10, minute=59, second=0, microsecond=0)
+            next_wake = (now_bdt + timedelta(days=1)).replace(hour=11, minute=59, second=0, microsecond=0)
             return True, next_wake
-        if now_bdt.hour < 10 or (now_bdt.hour == 10 and now_bdt.minute < 58):
-            next_wake = now_bdt.replace(hour=10, minute=59, second=0, microsecond=0)
+        if now_bdt.hour < 11 or (now_bdt.hour == 11 and now_bdt.minute < 58):
+            next_wake = now_bdt.replace(hour=11, minute=59, second=0, microsecond=0)
             return True, next_wake
         return False, None
 
@@ -550,13 +552,15 @@ class VpsSentinel:
         now_bdt = datetime.now(BDT)
         sleep_seconds = max(60, int((next_wake_bdt - now_bdt).total_seconds()))
         logger.info(
-            "Outside SCHEDULED_11_20 window (%s BDT). Entering NIGHT_SLEEP until %s BDT (%ss)",
+            "Outside SCHEDULED_12_20 window (%s BDT). Entering NIGHT_SLEEP until %s BDT (%ss)",
             now_bdt.strftime("%H:%M"),
             next_wake_bdt.strftime("%Y-%m-%d %H:%M"),
             sleep_seconds,
         )
         vps_model.update_sentinel_meta(state_code="NIGHT_SLEEP", last_sleep_reason="NIGHT_SLEEP")
-        self.push_sentinel_status("NIGHT_SLEEP", "NIGHT_SLEEP", extra={"next_wake_iso": next_wake_bdt.isoformat()})
+        sleep_power = power_service.get_power_telemetry()
+        sleep_power["estimated_watts"] = 0.8
+        self.push_sentinel_status("NIGHT_SLEEP", "NIGHT_SLEEP", extra={"next_wake_iso": next_wake_bdt.isoformat(), "power": sleep_power})
         self.stop_backend()
         self.stop_mt5()
         sleep_start = time.time()
