@@ -1,21 +1,26 @@
 """
-MT5 Personal VPS — Autonomous 24/7 & Scheduled (11AM-8PM BDT) Sentinel
-----------------------------------------------------------------------
+MT5 Personal VPS — Autonomous 24/7 & Fixed (12PM-9PM BDT) Sentinel
+------------------------------------------------------------------
 Self-healing supervisor running independently via Windows Task Scheduler:
-  1. Enforces Lenovo Battery Conservation Mode & AC/RTC Windows power locks.
+  1. Enforces Lenovo Battery Conservation Mode & AC/DC Windows power locks
+     (LIDACTION=0 AC/DC, UNATTENDSLEEP=0 AC/DC, standby=0 AC/DC, RTCWAKE=1 AC/DC).
   2. Runs a lightweight Win32 RegisterPowerSettingNotification listener for
      GUID_LIDSWITCH_STATE_CHANGE and persists live lid_state (OPEN/CLOSED) in SQLite.
   3. Tracks sentinel_started_ts, continuous_start_ts, state_code, and prior downtime.
   4. Ordered launch & auto-heal: MetaTrader 5 (terminal64.exe) FIRST -> main.py SECOND.
-  5. Honors remote vps_mode (SCHEDULED_11_20 vs FULL_24_7) in Bangladesh Time (UTC+6),
-     entering S3 Deep Sleep at 20:00 BDT with a hardware RTC Wake Timer for 10:59 AM BDT.
-  6. Power-Outage loop: 5s debounce -> S3 Deep Sleep with 5-minute RTC Wake Timer ->
-     instant silent wake check -> auto-recover when AC returns or safe shutdown at <=15% battery.
+  5. Honors remote vps_mode (SCHEDULED_12_21 vs FULL_24_7) in Bangladesh Time (UTC+6),
+     entering S3 Deep Sleep at 21:00 BDT with a hardware RTC Wake Timer for 11:59 AM BDT.
+  6. Power-Outage loop: 5s debounce -> clear ES_SYSTEM_REQUIRED -> S3 Deep Sleep with
+     5-minute RTC Wake Timer -> anti-flash 30s cooldown if slept_sec < 15s ->
+     on AC return (even with Lid CLOSED!): assert ES_SYSTEM_REQUIRED, force Wi-Fi
+     reconnect (netsh wlan connect), poll TCP up to 60s, recover MT5 + main.py + sync!
 """
 
 import ctypes
 from ctypes import wintypes
 import os
+import re
+import socket
 import subprocess
 import sys
 import threading
@@ -45,11 +50,16 @@ ERROR_ALREADY_EXISTS = 183
 ERROR_NOT_SUPPORTED = 50
 POWER_OUTAGE_WAKE_SECONDS = 300  # 5 minutes
 CRITICAL_BATTERY_PERCENT = 15
+SPURIOUS_WAKE_THRESHOLD_SEC = 15
+ANTI_FLASH_COOLDOWN_SEC = 30
 LOCAL_HEALTH_URL = f"http://{settings.HOST}:{settings.PORT}/api/vps/health"
 
 WM_POWERBROADCAST = 0x0218
 PBT_POWERSETTINGCHANGE = 0x8013
 DEVICE_NOTIFY_WINDOW_HANDLE = 0
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
 
 
 # ---------- Win32 Structs & Helpers ----------
@@ -116,6 +126,23 @@ class WNDCLASSW(ctypes.Structure):
         ("lpszMenuName", wintypes.LPCWSTR),
         ("lpszClassName", wintypes.LPCWSTR),
     ]
+
+
+def set_awake_execution_state(keep_awake: bool) -> None:
+    """
+    keep_awake=True:  Asserts ES_CONTINUOUS | ES_SYSTEM_REQUIRED so Windows NEVER enters
+                      Unattended Sleep even when woken by RTC with the Lid CLOSED.
+    keep_awake=False: Clears ES_SYSTEM_REQUIRED (ES_CONTINUOUS only) right before calling
+                      SetSuspendState so Windows actually enters and stays in S3 Deep Sleep.
+    """
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if keep_awake else ES_CONTINUOUS
+        kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+        kernel32.SetThreadExecutionState(flags)
+    except Exception as exc:
+        logger.warning("SetThreadExecutionState(keep_awake=%s) error: %s", keep_awake, exc)
 
 
 def start_lid_switch_listener() -> threading.Thread:
@@ -229,13 +256,15 @@ def enable_shutdown_privilege() -> bool:
         return False
 
 
-def enter_s3_with_rtc_wake(seconds: int, reason: str) -> bool:
+def enter_s3_with_rtc_wake(seconds: int, reason: str) -> Tuple[bool, float]:
     """
-    Arms a Win32 hardware RTC waitable timer (fResume=True) and puts the laptop into S3 Deep Sleep.
-    Blocks until the system wakes up, then cleanly closes the timer handle.
+    Clears ES_SYSTEM_REQUIRED, arms a single Win32 hardware RTC waitable timer (fResume=True),
+    and puts the laptop into S3 Deep Sleep.
+    Returns (suspend_ok, slept_seconds).
     """
     seconds = max(30, int(seconds))
     enable_shutdown_privilege()
+    set_awake_execution_state(False)  # Clear ES_SYSTEM_REQUIRED so Windows stays asleep!
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
@@ -244,7 +273,7 @@ def enter_s3_with_rtc_wake(seconds: int, reason: str) -> bool:
     h_timer = kernel32.CreateWaitableTimerW(None, True, "MT5_VPS_SENTINEL_RTC_WAKE")
     if not h_timer:
         logger.error("CreateWaitableTimerW failed: err=%s", ctypes.get_last_error())
-        return False
+        return False, 0.0
 
     try:
         due_time = ctypes.c_int64(-1 * seconds * 10_000_000)
@@ -253,12 +282,22 @@ def enter_s3_with_rtc_wake(seconds: int, reason: str) -> bool:
         err = ctypes.get_last_error()
         if not armed or err == ERROR_NOT_SUPPORTED:
             logger.error("SetWaitableTimer(fResume=True) failed: armed=%s err=%s; aborting sleep", armed, err)
-            return False
+            return False, 0.0
 
-        logger.info("Entering S3 Deep Sleep (%s) with hardware RTC wake in %ss", reason, seconds)
+        ac_now, pct_now = get_win32_power_status()
+        lid_now = vps_model.get_sentinel_meta().get("lid_state", "UNKNOWN")
+        sleep_start = time.time()
+        logger.info(
+            "Entering S3 Deep Sleep (%s) | AC=%s Bat=%s%% Lid=%s | RTC wake in %ss",
+            reason, ac_now, pct_now, lid_now, seconds,
+        )
         ok = bool(powrprof.SetSuspendState(False, False, False))
-        logger.info("Resumed from S3 Deep Sleep (%s): SetSuspendState=%s", reason, ok)
-        return ok
+        slept_sec = max(0.0, time.time() - sleep_start)
+        logger.info(
+            "Resumed from S3 Deep Sleep (%s): SetSuspendState=%s, slept=%.1fs",
+            reason, ok, slept_sec,
+        )
+        return ok, slept_sec
     finally:
         kernel32.CloseHandle(h_timer)
 
@@ -275,25 +314,32 @@ def acquire_single_instance_mutex() -> Optional[int]:
     return handle
 
 
-def run_hidden(cmd: list) -> None:
+def run_hidden(cmd: list) -> str:
     try:
-        subprocess.run(
+        res = subprocess.run(
             cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
             creationflags=CREATE_NO_WINDOW,
             timeout=15,
             check=False,
         )
+        return (res.stdout or "").strip()
     except Exception as exc:
         logger.warning("Command failed (%s): %s", cmd, exc)
+        return ""
 
 
 def apply_power_locks() -> None:
     ok, msg = power_service.enable_conservation_mode()
     logger.info("Conservation Mode enforced: %s (%s)", ok, msg)
-    run_hidden(["powercfg", "/change", "standby-timeout-ac", "0"])
+    # Lock BOTH AC and DC so Windows NEVER fights sentinel.py for lid/idle/unattended sleep
     run_hidden(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_BUTTONS", "LIDACTION", "0"])
+    run_hidden(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_BUTTONS", "LIDACTION", "0"])
+    run_hidden(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", "UNATTENDSLEEP", "0"])
+    run_hidden(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", "UNATTENDSLEEP", "0"])
+    run_hidden(["powercfg", "/change", "standby-timeout-ac", "0"])
+    run_hidden(["powercfg", "/change", "standby-timeout-dc", "0"])
     run_hidden(["powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE", "1"])
     run_hidden(["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE", "1"])
     run_hidden(["powercfg", "/setactive", "SCHEME_CURRENT"])
@@ -305,6 +351,7 @@ class VpsSentinel:
         self._backend_proc: Optional[subprocess.Popen] = None
         self._last_active_write = 0.0
         self._last_remote_mode_poll = 0.0
+        self._last_good_ssid: Optional[str] = None
         self._session = requests.Session()
 
     def _headers(self) -> dict:
@@ -312,6 +359,61 @@ class VpsSentinel:
             "Content-Type": "application/json",
             "X-VPS-Key": settings.VPS_API_KEY,
         }
+
+    # --- Wi-Fi Detection & Forced Reconnect ---
+    def capture_current_ssid(self) -> Optional[str]:
+        out = run_hidden(["netsh", "wlan", "show", "interfaces"])
+        for line in out.splitlines():
+            m = re.match(r"^\s*SSID\s*:\s*(.+)$", line)
+            if m and m.group(1).strip():
+                self._last_good_ssid = m.group(1).strip()
+                return self._last_good_ssid
+        if not self._last_good_ssid:
+            prof = run_hidden(["netsh", "wlan", "show", "profiles"])
+            for line in prof.splitlines():
+                m = re.match(r"^\s*All User Profile\s*:\s*(.+)$", line)
+                if m and m.group(1).strip():
+                    self._last_good_ssid = m.group(1).strip()
+                    break
+        return self._last_good_ssid
+
+    def force_wifi_reconnect(self) -> None:
+        ssid = self._last_good_ssid or self.capture_current_ssid()
+        if ssid:
+            out = run_hidden(["netsh", "wlan", "connect", f"name={ssid}"])
+            logger.info("Forced Wi-Fi reconnect (SSID=%s): %s", ssid, out or "sent")
+        else:
+            logger.warning("No saved Wi-Fi SSID found for forced reconnect")
+
+    def is_tcp_online(self) -> bool:
+        for host, port in (("trade.ponnostack.shop", 443), ("1.1.1.1", 443)):
+            try:
+                with socket.create_connection((host, port), timeout=3):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def wait_for_internet(self, max_seconds: int = 60, force_reconnect: bool = False) -> bool:
+        start = time.time()
+        if force_reconnect and not self.is_tcp_online():
+            self.force_wifi_reconnect()
+
+        last_reconnect_try = start
+        while (time.time() - start) < max_seconds:
+            if self.is_tcp_online():
+                try:
+                    r = self._session.get(f"{settings.API_BASE_URL}/vps/status", timeout=5)
+                    if r.status_code == 200:
+                        self.capture_current_ssid()
+                        return True
+                except Exception:
+                    pass
+            if force_reconnect and (time.time() - last_reconnect_try) >= 15:
+                self.force_wifi_reconnect()
+                last_reconnect_try = time.time()
+            time.sleep(3)
+        return False
 
     # --- Process Management ---
     def is_mt5_running(self) -> bool:
@@ -450,19 +552,7 @@ class VpsSentinel:
             if not self.is_backend_process_running():
                 self.start_backend()
 
-    # --- Remote Sync & Internet Helpers ---
-    def wait_for_internet(self, max_seconds: int = 45) -> bool:
-        deadline = time.time() + max_seconds
-        while time.time() < deadline:
-            try:
-                r = self._session.get(f"{settings.API_BASE_URL}/vps/status", timeout=5)
-                if r.status_code == 200:
-                    return True
-            except Exception:
-                pass
-            time.sleep(2)
-        return False
-
+    # --- Remote Sync Helpers ---
     def push_sentinel_status(self, vps_status: str, state_code: str, state_reason: str = "", extra: Optional[dict] = None) -> bool:
         if not settings.API_BASE_URL or not settings.VPS_API_KEY:
             return False
@@ -536,6 +626,30 @@ class VpsSentinel:
             state_code="ACTIVE",
         )
 
+    # --- Anti-Flash Cooldown Helper ---
+    def _anti_flash_cooldown(self, abort_on_ac_return: bool = True) -> bool:
+        """
+        Waits ANTI_FLASH_COOLDOWN_SEC (30s) after any spurious/aborted wake (<15s)
+        so SetSuspendState can NEVER rapid-flash or beep.
+        Returns True if AC returned during cooldown (when abort_on_ac_return=True).
+        """
+        logger.warning(
+            "Spurious/short S3 wake (<%ss) detected — holding %ss anti-flash cooldown before retrying sleep",
+            SPURIOUS_WAKE_THRESHOLD_SEC,
+            ANTI_FLASH_COOLDOWN_SEC,
+        )
+        deadline = time.time() + ANTI_FLASH_COOLDOWN_SEC
+        while time.time() < deadline:
+            if abort_on_ac_return:
+                ac, pct = get_win32_power_status()
+                if ac == 1:
+                    logger.info("AC returned during anti-flash cooldown! Aborting sleep retry.")
+                    return True
+                if pct != 255 and pct <= CRITICAL_BATTERY_PERCENT:
+                    self.handle_low_battery_shutdown()
+            time.sleep(2)
+        return False
+
     # --- Schedule Window (Fixed 9 Hours: 12:00 PM - 9:00 PM BDT) ---
     def should_night_sleep(self, mode: str) -> Tuple[bool, Optional[datetime]]:
         if settings.normalize_mode(mode) != "SCHEDULED_12_21":
@@ -550,6 +664,7 @@ class VpsSentinel:
         return False, None
 
     def handle_night_sleep(self, next_wake_bdt: datetime) -> None:
+        self.capture_current_ssid()
         now_bdt = datetime.now(BDT)
         sleep_seconds = max(60, int((next_wake_bdt - now_bdt).total_seconds()))
         logger.info(
@@ -561,14 +676,23 @@ class VpsSentinel:
         vps_model.update_sentinel_meta(state_code="NIGHT_SLEEP", last_sleep_reason="NIGHT_SLEEP")
         sleep_power = power_service.get_power_telemetry()
         sleep_power["estimated_watts"] = 0.8
-        self.push_sentinel_status("NIGHT_SLEEP", "NIGHT_SLEEP", "Scheduled Night Sleep (9 PM - 12 PM BDT)", extra={"next_wake_iso": next_wake_bdt.isoformat(), "power": sleep_power})
+        self.push_sentinel_status(
+            "NIGHT_SLEEP",
+            "NIGHT_SLEEP",
+            "Scheduled Night Sleep (9 PM - 12 PM BDT)",
+            extra={"next_wake_iso": next_wake_bdt.isoformat(), "power": sleep_power},
+        )
         self.stop_backend()
         self.stop_mt5()
         sleep_start = time.time()
         vps_model.update_sentinel_meta(last_active_ts=sleep_start, last_sleep_reason="NIGHT_SLEEP")
 
-        enter_s3_with_rtc_wake(sleep_seconds, "NIGHT_SLEEP")
+        _, slept_sec = enter_s3_with_rtc_wake(sleep_seconds, "NIGHT_SLEEP")
+        if slept_sec < SPURIOUS_WAKE_THRESHOLD_SEC:
+            self._anti_flash_cooldown(abort_on_ac_return=False)
 
+        # Woke up — immediately lock system awake (defeats Unattended Sleep even with Lid CLOSED!)
+        set_awake_execution_state(True)
         wake_ts = time.time()
         apply_power_locks()
         gap = int(wake_ts - sleep_start)
@@ -585,19 +709,25 @@ class VpsSentinel:
             continuous_start_ts=wake_ts,
             state_code="ACTIVE",
         )
-        self.wait_for_internet(max_seconds=45)
+        self.wait_for_internet(max_seconds=60, force_reconnect=True)
 
-    # --- Power-Outage S3 + 5-Min RTC Wake Loop ---
+    # --- Power-Outage S3 + 5-Min RTC Wake Loop (Zero Rapid Flashing!) ---
     def handle_low_battery_shutdown(self) -> None:
         logger.critical("CRITICAL LOW BATTERY (<=%s%%) on DC! Initiating safe shutdown...", CRITICAL_BATTERY_PERCENT)
         vps_model.update_sentinel_meta(last_sleep_reason="LOW_BATTERY_SHUTDOWN", state_code="LOW_BATTERY_SHUTDOWN")
-        self.push_sentinel_status("LOW_BATTERY_SHUTDOWN", "LOW_BATTERY_SHUTDOWN", "Critical Low Battery Shutdown (<=15%)", extra={"action_required": True})
+        self.push_sentinel_status(
+            "LOW_BATTERY_SHUTDOWN",
+            "LOW_BATTERY_SHUTDOWN",
+            "Critical Low Battery Shutdown (<=15%)",
+            extra={"action_required": True},
+        )
         self.stop_backend()
         self.stop_mt5()
         run_hidden(["shutdown", "/s", "/t", "5", "/c", "MT5 Personal VPS: Critical low battery safe shutdown"])
         sys.exit(0)
 
     def handle_power_outage(self) -> None:
+        self.capture_current_ssid()
         logger.warning("AC power drop detected; running 5-second debounce...")
         time.sleep(5)
         ac, pct = get_win32_power_status()
@@ -624,19 +754,31 @@ class VpsSentinel:
                 break
             if pct != 255 and pct <= CRITICAL_BATTERY_PERCENT:
                 self.handle_low_battery_shutdown()
-            slept = enter_s3_with_rtc_wake(POWER_OUTAGE_WAKE_SECONDS, f"POWER_CUT_SLEEP(bat={pct}%)")
-            if not slept:
-                time.sleep(30)
+
+            # Arm single +5-min RTC wake timer, clear ES_SYSTEM_REQUIRED, enter S3
+            ok, slept_sec = enter_s3_with_rtc_wake(POWER_OUTAGE_WAKE_SECONDS, f"POWER_CUT_SLEEP(bat={pct}%)")
+
             ac_after, pct_after = get_win32_power_status()
-            logger.info("Silent RTC wake power check: AC=%s, Battery=%s%%", ac_after, pct_after)
+            logger.info("Post-S3 power check: AC=%s, Battery=%s%%, slept=%.1fs", ac_after, pct_after, slept_sec)
             if ac_after == 1:
                 break
             if pct_after != 255 and pct_after <= CRITICAL_BATTERY_PERCENT:
                 self.handle_low_battery_shutdown()
 
+            # CRITICAL ANTI-FLASH GUARD: If sleep was aborted/spurious (<15s), wait 30s before retrying!
+            if (not ok) or (slept_sec < SPURIOUS_WAKE_THRESHOLD_SEC):
+                if self._anti_flash_cooldown(abort_on_ac_return=True):
+                    break
+
+        # ELECTRICITY RETURNED! Immediately defeat Unattended Sleep even if Lid is CLOSED!
+        set_awake_execution_state(True)
         wake_ts = time.time()
         downtime_sec = max(0, int(wake_ts - float(outage_start)))
-        logger.info("AC electricity RETURNED after %ss! Re-applying power locks & recovering stack...", downtime_sec)
+        lid_now = vps_model.get_sentinel_meta().get("lid_state", "UNKNOWN")
+        logger.info(
+            "AC electricity RETURNED after %ss (Lid=%s)! ES_SYSTEM_REQUIRED asserted; forcing Wi-Fi reconnect & recovering stack...",
+            downtime_sec, lid_now,
+        )
         apply_power_locks()
         vps_model.add_downtime_log(
             datetime.fromtimestamp(float(outage_start), tz=timezone.utc).isoformat(),
@@ -652,21 +794,24 @@ class VpsSentinel:
             state_code="ACTIVE",
         )
 
-        inet_ok = self.wait_for_internet(max_seconds=45)
-        logger.info("Post-outage Wi-Fi/internet check: %s", inet_ok)
+        inet_ok = self.wait_for_internet(max_seconds=60, force_reconnect=True)
+        logger.info("Post-outage Wi-Fi/internet recovery (Lid=%s): %s", lid_now, inet_ok)
         self.ensure_ordered_stack()
-        self.push_sentinel_status("TRYING_ACTIVE", "TRYING_ACTIVE", "Recovering After AC Power Return")
+        sync_ok = self.push_sentinel_status("TRYING_ACTIVE", "TRYING_ACTIVE", "Recovering After AC Power Return")
+        logger.info("Post-outage initial sync pushed (Lid=%s): %s", lid_now, sync_ok)
 
     # --- Main Forever Loop ---
     def run_forever(self) -> None:
         init_db()
+        set_awake_execution_state(True)  # Keep Windows awake even when Lid is CLOSED!
         start_lid_switch_listener()
         apply_power_locks()
+        self.capture_current_ssid()
         self.record_prior_downtime_on_boot()
-        self.wait_for_internet(max_seconds=20)
+        self.wait_for_internet(max_seconds=25, force_reconnect=True)
         self.sync_remote_mode_if_needed()
 
-        logger.info("MT5 Personal VPS Sentinel active (PID=%s)", os.getpid())
+        logger.info("MT5 Personal VPS Sentinel active (PID=%s, SSID=%s)", os.getpid(), self._last_good_ssid)
 
         while True:
             try:
@@ -674,6 +819,9 @@ class VpsSentinel:
                 if ac == 0:
                     self.handle_power_outage()
                     continue
+
+                # Ensure awake lock stays asserted while on AC
+                set_awake_execution_state(True)
 
                 mode = self.sync_remote_mode_if_needed()
                 go_sleep, next_wake = self.should_night_sleep(mode)
@@ -702,6 +850,7 @@ def main() -> None:
     try:
         VpsSentinel().run_forever()
     finally:
+        set_awake_execution_state(False)
         ctypes.windll.kernel32.CloseHandle(mutex)
 
 
