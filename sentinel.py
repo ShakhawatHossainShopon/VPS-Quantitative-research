@@ -463,7 +463,7 @@ class VpsSentinel:
             time.sleep(2)
         return False
 
-    def push_sentinel_status(self, vps_status: str, state_code: str, extra: Optional[dict] = None) -> bool:
+    def push_sentinel_status(self, vps_status: str, state_code: str, state_reason: str = "", extra: Optional[dict] = None) -> bool:
         if not settings.API_BASE_URL or not settings.VPS_API_KEY:
             return False
         local_state = vps_model.get_vps_state()
@@ -473,6 +473,7 @@ class VpsSentinel:
         payload = {
             "vps_status": vps_status,
             "state_code": state_code,
+            "state_reason": state_reason or vps_status,
             "vps_mode": local_state["mode"],
             "lid_state": meta.get("lid_state") or "UNKNOWN",
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -560,7 +561,7 @@ class VpsSentinel:
         vps_model.update_sentinel_meta(state_code="NIGHT_SLEEP", last_sleep_reason="NIGHT_SLEEP")
         sleep_power = power_service.get_power_telemetry()
         sleep_power["estimated_watts"] = 0.8
-        self.push_sentinel_status("NIGHT_SLEEP", "NIGHT_SLEEP", extra={"next_wake_iso": next_wake_bdt.isoformat(), "power": sleep_power})
+        self.push_sentinel_status("NIGHT_SLEEP", "NIGHT_SLEEP", "Scheduled Night Sleep (9 PM - 12 PM BDT)", extra={"next_wake_iso": next_wake_bdt.isoformat(), "power": sleep_power})
         self.stop_backend()
         self.stop_mt5()
         sleep_start = time.time()
@@ -590,7 +591,7 @@ class VpsSentinel:
     def handle_low_battery_shutdown(self) -> None:
         logger.critical("CRITICAL LOW BATTERY (<=%s%%) on DC! Initiating safe shutdown...", CRITICAL_BATTERY_PERCENT)
         vps_model.update_sentinel_meta(last_sleep_reason="LOW_BATTERY_SHUTDOWN", state_code="LOW_BATTERY_SHUTDOWN")
-        self.push_sentinel_status("LOW_BATTERY_SHUTDOWN", "LOW_BATTERY_SHUTDOWN", extra={"action_required": True})
+        self.push_sentinel_status("LOW_BATTERY_SHUTDOWN", "LOW_BATTERY_SHUTDOWN", "Critical Low Battery Shutdown (<=15%)", extra={"action_required": True})
         self.stop_backend()
         self.stop_mt5()
         run_hidden(["shutdown", "/s", "/t", "5", "/c", "MT5 Personal VPS: Critical low battery safe shutdown"])
@@ -613,7 +614,7 @@ class VpsSentinel:
         )
         logger.warning("Confirmed AC power outage (Battery=%s%%). Pushing POWER_CUT_SLEEP and entering S3 RTC loop.", pct)
 
-        self.push_sentinel_status("POWER_CUT_SLEEP", "POWER_CUT_SLEEP")
+        self.push_sentinel_status("POWER_CUT_SLEEP", "POWER_CUT_SLEEP", "AC Power Cut (Battery S3 Sleep)")
         self.stop_backend()
         self.stop_mt5()
 
@@ -654,7 +655,7 @@ class VpsSentinel:
         inet_ok = self.wait_for_internet(max_seconds=45)
         logger.info("Post-outage Wi-Fi/internet check: %s", inet_ok)
         self.ensure_ordered_stack()
-        self.push_sentinel_status("ONLINE", "ACTIVE")
+        self.push_sentinel_status("TRYING_ACTIVE", "TRYING_ACTIVE", "Recovering After AC Power Return")
 
     # --- Main Forever Loop ---
     def run_forever(self) -> None:

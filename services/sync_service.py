@@ -86,9 +86,27 @@ class SyncService:
 
         mt5_connection = self._build_minimal_mt5_connection(account)
 
+        # Strict All-Systems-Ready check: ACTIVE only when Wi-Fi + MT5 Process + MT5 Broker are ALL connected
+        mt5_proc_ok = bool(system_health.get("mt5_process_running"))
+        mt5_broker_ok = bool(account and account.get("connected"))
+        if mt5_proc_ok and mt5_broker_ok and not mt5_error:
+            vps_status = "ONLINE"
+            state_code = "ACTIVE"
+            state_reason = "All Systems Connected (Wi-Fi + MT5 + Broker)"
+        else:
+            vps_status = "TRYING_ACTIVE"
+            state_code = "TRYING_ACTIVE"
+            if not mt5_proc_ok:
+                state_reason = "MT5 Terminal Starting / Not Running"
+            elif not mt5_broker_ok:
+                state_reason = "MT5 Broker Disconnected / Reconnecting"
+            else:
+                state_reason = f"MT5 Sync Issue: {str(mt5_error)[:80]}"
+
         payload: Dict[str, Any] = {
-            "vps_status": "ONLINE",
-            "state_code": "ACTIVE",
+            "vps_status": vps_status,
+            "state_code": state_code,
+            "state_reason": state_reason,
             "vps_mode": local_state["mode"],
             "timestamp": now_iso,
             "lid_state": meta.get("lid_state") or power.get("lid_state") or "UNKNOWN",
