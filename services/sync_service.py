@@ -1,0 +1,194 @@
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+import requests
+from core.config import settings
+from core.logger import get_logger
+from models import vps_model
+from services.mt5_service import mt5_service
+from services.power_service import power_service
+
+logger = get_logger("services.sync_service")
+
+
+class SyncService:
+    def __init__(self) -> None:
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._tick_count = 0
+        self._last_symbols_sync = 0.0
+        self._session = requests.Session()
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="vps-sync-loop", daemon=True)
+        self._thread.start()
+        logger.info("Background SyncService started (interval=%ss, target=%s)", settings.SYNC_INTERVAL, settings.API_BASE_URL)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+        logger.info("Background SyncService stopped")
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "X-VPS-Key": settings.VPS_API_KEY,
+        }
+
+    def sync_once(self) -> Dict[str, Any]:
+        self._tick_count += 1
+        now_iso = datetime.now(timezone.utc).isoformat()
+        power = power_service.get_power_telemetry()
+        local_state = vps_model.get_vps_state()
+
+        account = None
+        positions: List[Dict[str, Any]] = []
+        symbols: Optional[List[Dict[str, Any]]] = None
+        mt5_error = None
+
+        try:
+            account = mt5_service.get_account_info()
+            positions = mt5_service.get_positions()
+            # Push symbols on first sync and every 30 seconds thereafter
+            if self._tick_count == 1 or (time.time() - self._last_symbols_sync) >= 30:
+                symbols = mt5_service.get_symbols(limit=120)
+                self._last_symbols_sync = time.time()
+        except Exception as exc:
+            mt5_error = str(exc)
+            logger.warning("MT5 telemetry error during sync: %s", exc)
+
+        payload: Dict[str, Any] = {
+            "vps_status": "ONLINE",
+            "vps_mode": local_state["mode"],
+            "timestamp": now_iso,
+            "power": power,
+            "account": account,
+            "positions": positions,
+            "mt5_error": mt5_error,
+            "downtime_logs": vps_model.get_downtime_logs(limit=10),
+        }
+        if symbols is not None:
+            payload["symbols"] = symbols
+
+        sync_ok = False
+        sync_error = None
+        pending_commands: List[Dict[str, Any]] = []
+
+        if settings.API_BASE_URL and settings.VPS_API_KEY:
+            try:
+                resp = self._session.post(
+                    f"{settings.API_BASE_URL}/vps/sync",
+                    json=payload,
+                    headers=self._headers(),
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    body = resp.json()
+                    if body.get("success"):
+                        sync_ok = True
+                        resp_data = body.get("data") or {}
+                        pending_commands = resp_data.get("pending_commands") or []
+                        remote_mode = resp_data.get("vps_mode")
+                        if remote_mode in settings.VALID_MODES and remote_mode != local_state["mode"]:
+                            vps_model.set_vps_mode(remote_mode)
+                            logger.info("Synced remote mode change -> %s", remote_mode)
+                    else:
+                        sync_error = body.get("message") or "Remote sync rejected"
+                else:
+                    sync_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            except Exception as exc:
+                sync_error = str(exc)
+                logger.warning("Remote sync failed: %s", exc)
+        else:
+            sync_error = "API_BASE_URL or VPS_API_KEY not configured"
+
+        vps_model.upsert_vps_state(
+            status="ONLINE",
+            last_sync_at=now_iso,
+            last_sync_ok=sync_ok,
+            last_sync_error=sync_error,
+            battery_percent=power["battery_percent"],
+            ac_online=power["ac_online"],
+            charging=power["charging"],
+            conservation_mode=power["conservation_mode"],
+            uptime_seconds=power["uptime_seconds"],
+            account=account,
+            positions=positions,
+        )
+
+        for cmd in pending_commands:
+            self._execute_remote_command(cmd)
+
+        return {"sync_ok": sync_ok, "sync_error": sync_error, "commands_executed": len(pending_commands)}
+
+    def _execute_remote_command(self, cmd: Dict[str, Any]) -> None:
+        cmd_id = cmd.get("id")
+        action = (cmd.get("action") or "").upper()
+        payload = cmd.get("payload") or {}
+        ok = False
+        result: Any = None
+        message = ""
+
+        try:
+            if action == "SET_MODE":
+                new_mode = payload.get("mode")
+                state = vps_model.set_vps_mode(new_mode)
+                ok = True
+                result = {"mode": state["mode"]}
+                message = f"Mode updated to {state['mode']}"
+            elif action == "OPEN_TRADE":
+                result = mt5_service.open_position(
+                    symbol=payload["symbol"],
+                    side=payload["side"],
+                    volume=float(payload["volume"]),
+                    sl=payload.get("sl"),
+                    tp=payload.get("tp"),
+                    comment=payload.get("comment") or "MT5-VPS",
+                )
+                ok = True
+                message = f"Opened {result['side']} {result['volume']} {result['symbol']}"
+            elif action == "CLOSE_TRADE":
+                result = mt5_service.close_position(int(payload["ticket"]))
+                ok = True
+                message = f"Closed position #{result['ticket']}"
+            elif action == "ENABLE_CONSERVATION":
+                ok, message = power_service.enable_conservation_mode()
+                result = {"conservation_mode": ok}
+            else:
+                message = f"Unsupported command action: {action}"
+        except Exception as exc:
+            ok = False
+            message = str(exc)
+            logger.error("Remote command #%s (%s) failed: %s", cmd_id, action, exc)
+
+        try:
+            self._session.post(
+                f"{settings.API_BASE_URL}/vps/command-result",
+                json={
+                    "command_id": cmd_id,
+                    "status": "COMPLETED" if ok else "FAILED",
+                    "result": result,
+                    "message": message,
+                },
+                headers=self._headers(),
+                timeout=10,
+            )
+            logger.info("Reported command #%s (%s) -> %s", cmd_id, action, "COMPLETED" if ok else "FAILED")
+        except Exception as exc:
+            logger.warning("Failed reporting command #%s result: %s", cmd_id, exc)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.sync_once()
+            except Exception as exc:
+                logger.exception("Unhandled error in sync loop: %s", exc)
+            self._stop_event.wait(settings.SYNC_INTERVAL)
+
+
+sync_service = SyncService()

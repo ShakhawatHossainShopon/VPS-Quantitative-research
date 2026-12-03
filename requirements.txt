@@ -1,0 +1,6 @@
+MetaTrader5>=5.0.45
+psutil>=6.0.0
+requests>=2.32.0
+python-dotenv>=1.0.1
+fastapi>=0.115.0
+uvicorn>=0.32.0
