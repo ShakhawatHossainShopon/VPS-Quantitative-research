@@ -50,6 +50,9 @@ class SyncService:
                 "is_cent": None,
                 "account_unit": None,
                 "symbol_suffix": None,
+                "currency": None,
+                "balance": None,
+                "balance_usd": None,
             }
         return {
             "connected": bool(account.get("connected")),
@@ -59,6 +62,9 @@ class SyncService:
             "is_cent": bool(account.get("is_cent")),
             "account_unit": account.get("account_unit"),
             "symbol_suffix": account.get("symbol_suffix"),
+            "currency": account.get("currency"),
+            "balance": account.get("balance"),
+            "balance_usd": account.get("balance_usd"),
         }
 
     def sync_once(self) -> Dict[str, Any]:

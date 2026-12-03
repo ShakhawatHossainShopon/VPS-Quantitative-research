@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MT5 Personal VPS — New PC Setup & Migration Guide</title>
+  <style>
+    :root {
+      --bg: #F8FAFC;
+      --surface: #FFFFFF;
+      --subtle: #F1F5F9;
+      --border: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --text: #0F172A;
+      --secondary: #475569;
+      --muted: #64748B;
+      --indigo: #4F46E5;
+      --indigo-bg: #EEF2FF;
+      --indigo-border: #C7D2FE;
+      --emerald: #059669;
+      --emerald-bg: #ECFDF5;
+      --emerald-border: #A7F3D0;
+      --amber: #D97706;
+      --amber-bg: #FFFBEB;
+      --amber-border: #FDE68A;
+      --radius: 12px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      padding: 24px 16px 64px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 24px;
+      box-shadow: var(--shadow);
+    }
+    .hero {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      background: var(--indigo-bg);
+      color: var(--indigo);
+      border: 1px solid var(--indigo-border);
+      margin-bottom: 8px;
+    }
+    h1 { font-size: 1.45rem; font-weight: 800; letter-spacing: -0.02em; }
+    .subtitle { color: var(--secondary); font-size: 0.92rem; margin-top: 4px; }
+    .progress-box {
+      min-width: 210px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .progress-top { display: flex; justify-content: space-between; font-size: 0.82rem; font-weight: 700; margin-bottom: 8px; }
+    .progress-track { height: 8px; background: #E2E8F0; border-radius: 999px; overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: var(--emerald); transition: width 0.25s ease; }
+    .reset-link {
+      background: none; border: none; color: var(--muted); font-size: 0.75rem;
+      cursor: pointer; text-decoration: underline; margin-top: 8px; display: inline-block;
+    }
+
+    /* AI Auto-Setup Prompt Card */
+    .ai-card {
+      border: 1px solid var(--indigo-border);
+      background: linear-gradient(180deg, #F5F7FF 0%, #FFFFFF 38%);
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .card-title { font-size: 1.06rem; font-weight: 800; color: var(--text); }
+    .card-sub { font-size: 0.83rem; color: var(--muted); }
+    .btn {
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn-primary { background: var(--indigo); color: #FFFFFF; }
+    .btn-primary:hover { background: #4338CA; }
+    .btn-copy {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      color: var(--secondary);
+      padding: 5px 10px;
+      font-size: 0.76rem;
+    }
+    .btn-copy:hover { border-color: var(--indigo); color: var(--indigo); }
+    .btn-copied { background: var(--emerald-bg) !important; border-color: var(--emerald-border) !important; color: var(--emerald) !important; }
+
+    /* Step Cards */
+    .step-card { transition: border-color 0.2s ease, background 0.2s ease; }
+    .step-card.done { border-color: var(--emerald-border); background: #FAFFFC; }
+    .step-header {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .step-check {
+      width: 20px;
+      height: 20px;
+      margin-top: 3px;
+      accent-color: var(--emerald);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .step-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--indigo);
+    }
+    .step-card.done .step-label { color: var(--emerald); }
+    .step-title { font-size: 1.02rem; font-weight: 700; color: var(--text); }
+    .step-body { margin-top: 12px; padding-left: 32px; display: flex; flex-direction: column; gap: 10px; }
+    .step-body p, .step-body li { font-size: 0.88rem; color: var(--secondary); }
+    .step-body ul { padding-left: 18px; display: flex; flex-direction: column; gap: 5px; }
+
+    .code-wrap {
+      position: relative;
+      background: #F8FAFC;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      overflow: hidden;
+    }
+    .code-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 12px;
+      background: var(--subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    pre {
+      padding: 12px 14px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.81rem;
+      line-height: 1.55;
+      color: #0F172A;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .note {
+      background: var(--amber-bg);
+      border: 1px solid var(--amber-border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.83rem;
+      color: #92400E;
+    }
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-top: 8px;
+    }
+    .arch-pill {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.8rem;
+    }
+    .arch-pill strong { display: block; color: var(--text); font-family: monospace; margin-bottom: 2px; }
+    .footer { text-align: center; font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
+    @media (max-width: 640px) {
+      .card { padding: 16px; }
+      .step-body { padding-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <!-- Hero -->
+    <section class="card hero">
+      <div>
+        <span class="badge">Pure Light Mode · Zero-Build Migration Guide</span>
+        <h1>MT5 Personal VPS — New PC Setup Guide</h1>
+        <p class="subtitle">Step-by-step migration playbook for <strong>VPS-Quantitative-research</strong> → <code>trade.ponnostack.shop</code></p>
+      </div>
+      <div class="progress-box">
+        <div class="progress-top">
+          <span>Setup Progress</span>
+          <span id="progress-count">0 / 6 Done</span>
+        </div>
+        <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+        <button id="btn-reset" class="reset-link" type="button">Reset checkboxes</button>
+      </div>
+    </section>
+
+    <!-- Prominent AI Auto-Setup Prompt Card -->
+    <section class="card ai-card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">🤖 AI Auto-Setup Prompt (Antigravity / ChatGPT)</div>
+          <div class="card-sub">Paste this prompt into an AI coding agent on any fresh Windows 10/11 PC to auto-install and verify everything.</div>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-copy-ai">Copy Prompt</button>
+      </div>
+      <div class="code-wrap">
+        <div class="code-top"><span>Ready-to-Paste AI Agent Prompt</span><span>Windows 10/11 64-bit</span></div>
+        <pre id="ai-prompt-text">You are setting up my MT5 Personal VPS (VPS-Quantitative-research) on this Windows 10/11 64-bit PC. Execute step-by-step and verify each step live:
+
+1. Check prerequisites:
+   - Verify Python 3.11 (64-bit), Git, and MetaTrader 5 (`C:\Program Files\MetaTrader 5\terminal64.exe`) are installed. If Python 3.11 (64-bit) is missing, install it silently with PATH enabled.
+2. Clone & install backend:
+   - Clone `https://github.com/ShakhawatHossainShopon/VPS-Quantitative-research.git` into `C:\mt5-vps`.
+   - Create `C:\mt5-vps\venv` using Python 3.11 (64-bit) and run `pip install -r requirements.txt`.
+3. Configure `.env` securely:
+   - Copy `.env.example` to `.env` (keep `.env` strictly gitignored — NEVER commit secrets).
+   - Pause and ask me ONLY for my `VPS_API_KEY` and `WIFI_SSID` (and confirm `MT5_TERMINAL_PATH` if non-default).
+4. Apply Windows 24/7 Power Policies (Admin):
+   - Set AC & DC `LIDACTION=0`, AC & DC `UNATTENDSLEEP=0`, AC & DC `standby-timeout=0`, and AC & DC `RTCWAKE=1` on `SCHEME_CURRENT`, then run `powercfg /setactive SCHEME_CURRENT`.
+5. Register autonomous Task Scheduler job:
+   - Register `MT5_Personal_VPS_Sentinel` to run `C:\mt5-vps\venv\Scripts\pythonw.exe "C:\mt5-vps\sentinel.py"` AtLogOn with Highest Privileges, `AllowStartIfOnBatteries=True`, `DontStopIfGoingOnBatteries=True`, `WakeToRun=True`, Unlimited execution time, and Restart on failure.
+6. Start & Verify live:
+   - Start `MT5_Personal_VPS_Sentinel`, wait ~12 seconds, and verify `GET https://trade.ponnostack.shop/api/vps/status` returns `ONLINE`, `mt5_connection.connected=true`, and live MT5 `balance`.</pre>
+      </div>
+    </section>
+
+    <!-- Prerequisites -->
+    <section class="card step-card" data-step="prereq">
+      <label class="step-header">
+        <input type="checkbox" class="step-check" data-key="prereq" />
+        <div>
+          <div class="step-label">Checklist 0 · Prerequisites</div>
+          <div class="step-title">Prepare Windows 10/11 PC, Python 3.11 (64-bit), Git &amp; MetaTrader 5</div>
+        </div>
+      </label>
+      <div class="step-body">
+        <ul>
+          <li><strong>OS:</strong> Windows 10 or Windows 11 (64-bit) with Administrator privileges.</li>
+          <li><strong>Python:</strong> Python <strong>3.11.x (64-bit)</strong> — required for the native <code>MetaTrader5</code> wheel.</li>
+          <li><strong>Git:</strong> Git for Windows installed and available on <code>PATH</code>.</li>
+          <li><strong>MetaTrader 5:</strong> Installed at <code>C:\Program Files\MetaTrader 5\terminal64.exe</code> and logged into your <strong>Exness</strong> account (works dynamically with both Standard USD <code>m</code> and Standard Cent USC <code>c</code> accounts).</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Step 1 -->
+    <section class="card step-card" data-step="step1">
+      <label class="step-header">
+        <input type="checkbox" class="step-check" data-key="step1" />
+        <div>
+          <div class="step-label">Step 1 · Clone &amp; Virtualenv</div>
+          <div class="step-title">Clone VPS-Quantitative-research into C:\mt5-vps &amp; Install Dependencies</div>
+        </div>
+      </label>
+      <div class="step-body">
+        <p>Open PowerShell as Administrator and set up the local 4-file modular MVC backend:</p>
+        <div class="code-wrap">
+          <div class="code-top"><span>PowerShell</span><button type="button" class="btn btn-copy" data-copy-target="code-step1">Copy</button></div>
+          <pre id="code-step1">git clone https://github.com/ShakhawatHossainShopon/VPS-Quantitative-research.git C:\mt5-vps
+cd C:\mt5-vps
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install --upgrade pip
+.\venv\Scripts\pip.exe install -r requirements.txt</pre>
+        </div>
+        <div class="arch-grid">
+          <div class="arch-pill"><strong>models/</strong>Pydantic + SQLite helpers</div>
+          <div class="arch-pill"><strong>services/</strong>MT5, Power &amp; Sync logic</div>
+          <div class="arch-pill"><strong>controllers/</strong>Standard JSON handlers</div>
+          <div class="arch-pill"><strong>routes/</strong>Auto-mounted *_route.py</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 2 -->
+    <section class="card step-card" data-step="step2">
+      <label class="step-header">
+        <input type="checkbox" class="step-check" data-key="step2" />
+        <div>
+          <div class="step-label">Step 2 · Environment Config</div>
+          <div class="step-title">Copy .env.example → .env &amp; Fill Your Private Credentials</div>
+        </div>
+      </label>
+      <div class="step-body">
+        <p>Create your local gitignored <code>.env</code> file and replace the placeholder values ONLY:</p>
+        <div class="code-wrap">
+          <div class="code-top"><span>PowerShell</span><button type="button" class="btn btn-copy" data-copy-target="code-step2a">Copy</button></div>
+          <pre id="code-step2a">Copy-Item C:\mt5-vps\.env.example C:\mt5-vps\.env
+notepad C:\mt5-vps\.env</pre>
+        </div>
+        <div class="code-wrap">
+          <div class="code-top"><span>C:\mt5-vps\.env (Placeholders — NEVER commit real keys)</span><button type="button" class="btn btn-copy" data-copy-target="code-step2b">Copy</button></div>
+          <pre id="code-step2b">VPS_SYNC_URL=https://trade.ponnostack.shop/api/vps/sync
+API_BASE_URL=https://trade.ponnostack.shop/api
+VPS_API_KEY=CHANGE_ME_YOUR_64_HEX_VPS_API_KEY
+MT5_TERMINAL_PATH=C:\Program Files\MetaTrader 5\terminal64.exe
+WIFI_SSID=YOUR_WIFI_NETWORK_NAME
+SYNC_INTERVAL=3
+VPS_MODE=SCHEDULED_12_21
+HOST=127.0.0.1
+PORT=5000</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 3 -->
+    <section class="card step-card" data-step="step3">
+      <label class="step-header">
+        <input type="checkbox" class="step-check" data-key="step3" />
+        <div>
+          <div class="step-label">Step 3 · Windows Power Policies</div>
+          <div class="step-title">Lock AC/DC Lid, Unattended Sleep, Standby &amp; Hardware RTC Wake Timers</div>
+        </div>
+      </label>
+      <div class="step-body">
+        <p>Run in an <strong>Administrator PowerShell</strong> so Windows never fights <code>sentinel.py</code> for sleep/wake control (even with the laptop lid closed):</p>
+        <div class="code-wrap">
+          <div class="code-top"><span>Administrator PowerShell</span><button type="button" class="btn btn-copy" data-copy-target="code-step3">Copy</button></div>
+          <pre id="code-step3">powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP UNATTENDSLEEP 0
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_SLEEP UNATTENDSLEEP 0
+powercfg /change standby-timeout-ac 0
+powercfg /change standby-timeout-dc 0
+powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1
+powercfg /setactive SCHEME_CURRENT</pre>
+        </div>
+        <div class="note">
+          <strong>Optional Lenovo Battery Conservation Mode:</strong> On Lenovo laptops with the <code>ACPIVPC</code> driver (<code>\\.\EnergyDrv</code>), <code>sentinel.py</code> automatically sends IOCTL <code>0x831020F8</code> (<code>uint32(3)</code>) on startup to cap battery charging around 55–62% while plugged in 24/7. On non-Lenovo PCs, it safely skips this call without error.
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 4 -->
+    <section class="card step-card" data-step="step4">
+      <label class="step-header">
+        <input type="checkbox" class="step-check" data-key="step4" />
+        <div>
+          <div class="step-label">Step 4 · Autonomous Task Scheduler</div>
+          <div class="step-title">Register MT5_Personal_VPS_Sentinel (Windowless Auto-Start)</div>
+        </div>
+      </label>
+      <div class="step-body">
+        <p>Register the background Windows Task Scheduler supervisor using <code>venv\Scripts\pythonw.exe</code> (Highest Privileges, <code>WakeToRun</code>, Unlimited runtime, auto-restart on failure):</p>
+        <div class="code-wrap">
+          <div class="code-top"><span>Administrator PowerShell</span><button type="button" class="btn btn-copy" data-copy-target="code-step4">Copy</button></div>
+          <pre id="code-step4">$action = New-ScheduledTaskAction -Execute "C:\mt5-vps\venv\Scripts\pythonw.exe" -Argument '"C:\mt5-vps\sentinel.py"' -WorkingDirectory "C:\mt5-vps"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:USERNAME"
+$principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -WakeToRun -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "MT5_Personal_VPS_Sentinel" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
+Start-ScheduledTask -TaskName "MT5_Personal_VPS_Sentinel"</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 5 -->
+    <section class="card step-card" data-step="step5">
+      <label class="step-header">
+        <input type="checkbox" class="step-check" data-key="step5" />
+        <div>
+          <div class="step-label">Step 5 · Live Verification</div>
+          <div class="step-title">Confirm Live Heartbeat &amp; MT5 Balance on trade.ponnostack.shop</div>
+        </div>
+      </label>
+      <div class="step-body">
+        <p>Wait ~12 seconds after starting the task, then verify both local health and live remote NOC sync:</p>
+        <div class="code-wrap">
+          <div class="code-top"><span>PowerShell Verification</span><button type="button" class="btn btn-copy" data-copy-target="code-step5">Copy</button></div>
+          <pre id="code-step5">Get-ScheduledTask -TaskName "MT5_Personal_VPS_Sentinel" | Select-Object TaskName, State
+Invoke-RestMethod "http://127.0.0.1:5000/api/vps/health"
+(Invoke-RestMethod "https://trade.ponnostack.shop/api/vps/status").data | Select-Object computed_state, vps_mode, lid_state, mt5_connection</pre>
+        </div>
+        <p>Open <strong><a href="https://trade.ponnostack.shop" target="_blank" rel="noopener">https://trade.ponnostack.shop</a></strong> — you should see <code>🟢 Active · Online</code>, live laptop hardware telemetry, and your connected MT5 account with live Balance.</p>
+      </div>
+    </section>
+
+    <footer class="footer">MT5 Personal VPS · Self-Contained Migration Playbook · Open directly in any browser</footer>
+  </main>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = 'mt5_vps_migration_progress_v1';
+      const checks = Array.from(document.querySelectorAll('.step-check'));
+      const progressCount = document.getElementById('progress-count');
+      const progressFill = document.getElementById('progress-fill');
+
+      function loadState() {
+        try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); }
+        catch { return {}; }
+      }
+
+      function saveState(map) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(map)); } catch {}
+      }
+
+      function refreshProgress() {
+        const map = {};
+        let done = 0;
+        checks.forEach((cb) => {
+          const card = cb.closest('.step-card');
+          card.classList.toggle('done', cb.checked);
+          map[cb.dataset.key] = cb.checked;
+          if (cb.checked) done += 1;
+        });
+        saveState(map);
+        progressCount.textContent = `${done} / ${checks.length} Done`;
+        progressFill.style.width = `${Math.round((done / checks.length) * 100)}%`;
+      }
+
+      const saved = loadState();
+      checks.forEach((cb) => {
+        cb.checked = Boolean(saved[cb.dataset.key]);
+        cb.addEventListener('change', refreshProgress);
+      });
+      refreshProgress();
+
+      document.getElementById('btn-reset').addEventListener('click', () => {
+        checks.forEach((cb) => { cb.checked = false; });
+        refreshProgress();
+      });
+
+      async function copyText(text, btn, defaultLabel) {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        btn.classList.add('btn-copied');
+        btn.textContent = 'Copied!';
+        setTimeout(() => {
+          btn.classList.remove('btn-copied');
+          btn.textContent = defaultLabel;
+        }, 1800);
+      }
+
+      document.getElementById('btn-copy-ai').addEventListener('click', (e) => {
+        const promptText = document.getElementById('ai-prompt-text').textContent;
+        copyText(promptText, e.currentTarget, 'Copy Prompt');
+      });
+
+      document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = document.getElementById(btn.dataset.copyTarget);
+          if (target) copyText(target.textContent, btn, 'Copy');
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
