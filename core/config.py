@@ -19,18 +19,18 @@ class Settings:
     HOST: str = os.getenv("HOST", "127.0.0.1")
     PORT: int = int(os.getenv("PORT", "5000"))
 
-    VALID_MODES = ("SCHEDULED_12_20", "FULL_24_7")
+    VALID_MODES = ("SCHEDULED_12_21", "FULL_24_7")
 
     @classmethod
     def normalize_mode(cls, mode: str) -> str:
         m = (mode or "").strip().upper()
-        if m in ("SCHEDULED_11_20", "SCHEDULED_12_20"):
-            return "SCHEDULED_12_20"
+        if m in ("SCHEDULED_11_20", "SCHEDULED_12_20", "SCHEDULED_12_21"):
+            return "SCHEDULED_12_21"
         if m == "FULL_24_7":
             return "FULL_24_7"
-        return "SCHEDULED_12_20"
+        return "SCHEDULED_12_21"
 
-    VPS_MODE: str = normalize_mode.__func__(None, os.getenv("VPS_MODE", "SCHEDULED_12_20"))  # type: ignore
+    VPS_MODE: str = normalize_mode.__func__(None, os.getenv("VPS_MODE", "SCHEDULED_12_21"))  # type: ignore
 
 
 settings = Settings()

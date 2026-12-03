@@ -130,7 +130,7 @@ def upsert_vps_state(
 
 def set_vps_mode(mode: str) -> Dict[str, Any]:
     norm = settings.normalize_mode(mode)
-    if (mode or "").strip().upper() not in ("SCHEDULED_12_20", "SCHEDULED_11_20", "FULL_24_7"):
+    if (mode or "").strip().upper() not in ("SCHEDULED_12_21", "SCHEDULED_12_20", "SCHEDULED_11_20", "FULL_24_7"):
         raise ValueError(f"Invalid mode '{mode}'. Expected one of {settings.VALID_MODES}")
     return upsert_vps_state(mode=norm)
 
