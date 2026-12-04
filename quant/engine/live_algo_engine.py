@@ -1362,6 +1362,28 @@ class LiveAlgoEngine:
                 return self._cmd_delete(client_id)
             return False, f"Unknown algo command action: {action}"
 
+    def _get_other_active_used_capital(self, exclude_client_id: int) -> float:
+        """
+        Step 15.1 Conservation-of-Money Guard:
+        Sum live `risk_model.current_balance` (`allocated_capital + realized_pnl`) across
+        all other active (non-STOPPED) Algo Clients, NOT static starting capital.
+        """
+        with get_connection() as conn:
+            other_rows = conn.execute(
+                "SELECT config_json, risk_state_json FROM live_algo_clients WHERE status != 'STOPPED' AND client_id != ?",
+                (int(exclude_client_id),),
+            ).fetchall()
+        used = 0.0
+        for r in other_rows:
+            cfg = _safe_json_loads(r["config_json"], {})
+            rs = _safe_json_loads(r["risk_state_json"], {})
+            try:
+                rm = self._load_risk_model(cfg, rs)
+                used += max(0.0, float(rm.current_balance))
+            except Exception:
+                used += max(0.0, float((rs.get("config") or {}).get("allocated_capital", 0.0)))
+        return round(used, 2)
+
     def _cmd_create_start(self, client_id: int, payload: Dict[str, Any]) -> Tuple[bool, str]:
         if client_id <= 0:
             return False, "Invalid client_id"
@@ -1383,24 +1405,17 @@ class LiveAlgoEngine:
             if conflict:
                 return False, f"Symbol {resolved_sym} already has an active Algo Client (#{conflict['client_id']} {conflict['name']})"
 
-            # Hard Guard 2: Total Capital Allocation <= Live MT5 Balance
-            other_rows = conn.execute(
-                "SELECT risk_state_json FROM live_algo_clients WHERE status != 'STOPPED' AND client_id != ?",
-                (client_id,),
-            ).fetchall()
-
+        # Hard Guard 2 (Step 15.1): sum(other active current_balance) + new_allocated <= Live MT5 Balance
         rm_cfg = payload.get("risk_config") or {}
         new_alloc = float(rm_cfg.get("allocated_capital", 2000.0))
-        existing_alloc = 0.0
-        for r in other_rows:
-            rs = _safe_json_loads(r["risk_state_json"], {})
-            existing_alloc += float((rs.get("config") or {}).get("allocated_capital", 0.0))
+        used_capital = self._get_other_active_used_capital(client_id)
 
         live_bal, _ = _get_live_balance_usd()
-        if live_bal is not None and (existing_alloc + new_alloc) > (live_bal + 0.01):
+        if live_bal is not None and (used_capital + new_alloc) > (live_bal + 0.01):
+            rem = round(max(0.0, live_bal - used_capital), 2)
             return (
                 False,
-                f"Total allocation (${existing_alloc + new_alloc:.2f}) exceeds Live MT5 Balance (${live_bal:.2f})",
+                f"Total active capital (${used_capital + new_alloc:.2f}) exceeds Live MT5 Balance (${live_bal:.2f}). Remaining unallocated: ${rem:.2f}",
             )
 
         risk_model = create_risk_model(str(payload.get("risk_model_id") or "four_step_dynamic_risk_model"), rm_cfg)
@@ -1571,6 +1586,17 @@ class LiveAlgoEngine:
         # Validate strategy & sizer too
         create_strategy(str(cfg.get("strategy_id") or "ema_trend_pullback_atr"), cfg.get("strategy_config") or {})
         create_position_sizer(str(cfg.get("position_sizer_id") or "universal_position_sizer"), cfg.get("position_sizer_config") or {})
+
+        # Step 15.1 Hard Guard 2 on UPDATE_CONFIG: other active current_balance + this new valuation <= Live MT5 Balance
+        if str(r.get("status") or "").upper() != "STOPPED":
+            used_other = self._get_other_active_used_capital(client_id)
+            live_bal, _ = _get_live_balance_usd()
+            if live_bal is not None and (used_other + max(0.0, float(new_rm.current_balance))) > (live_bal + 0.01):
+                rem = round(max(0.0, live_bal - used_other), 2)
+                return (
+                    False,
+                    f"Updated valuation (${used_other + float(new_rm.current_balance):.2f}) exceeds Live MT5 Balance (${live_bal:.2f}). Max available for this client: ${rem:.2f}",
+                )
 
         with get_connection() as conn:
             conn.execute(
