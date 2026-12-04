@@ -9,6 +9,9 @@ from models import vps_model
 from services.mt5_service import mt5_service
 from services.power_service import power_service
 from services.risk_model_service import risk_model_service
+from services.strategy_service import strategy_service
+from services.daily_drawdown_service import daily_drawdown_service
+from services.position_sizer_service import position_sizer_service
 
 logger = get_logger("services.sync_service")
 
@@ -132,6 +135,18 @@ class SyncService:
                 payload["risk_models"] = risk_model_service.list_models()
             except Exception as exc:
                 logger.warning("Failed collecting risk_models metadata: %s", exc)
+            try:
+                payload["strategies"] = strategy_service.list_models()
+            except Exception as exc:
+                logger.warning("Failed collecting strategies metadata: %s", exc)
+            try:
+                payload["daily_drawdown_models"] = daily_drawdown_service.list_models()
+            except Exception as exc:
+                logger.warning("Failed collecting daily_drawdown_models metadata: %s", exc)
+            try:
+                payload["position_sizers"] = position_sizer_service.list_models()
+            except Exception as exc:
+                logger.warning("Failed collecting position_sizers metadata: %s", exc)
 
         sync_ok = False
         sync_error = None
