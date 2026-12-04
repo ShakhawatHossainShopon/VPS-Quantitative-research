@@ -223,6 +223,53 @@ class MT5Service:
                 )
             return result
 
+    def get_tradable_symbol_catalog(self, limit: int = 150) -> List[Dict[str, Any]]:
+        """Lightweight tradable symbol catalog for web backtest picker (no per-symbol tick calls)."""
+        with self._lock:
+            ok, msg = self.ensure_initialized()
+            if not ok:
+                raise RuntimeError(msg)
+
+            acc = mt5.account_info()
+            all_syms = mt5.symbols_get() or ()
+            _, active_suffix = self._detect_suffix_and_cent(acc, all_syms)
+
+            tradable = [s for s in all_syms if getattr(s, "trade_mode", 0) != 0]
+            if active_suffix:
+                suffix_filtered = [s for s in tradable if s.name.endswith(active_suffix)]
+                if suffix_filtered:
+                    tradable = suffix_filtered
+
+            def _cat_rank(path_str: str) -> Tuple[int, str]:
+                pl = (path_str or "").lower()
+                if "crypto" in pl:
+                    return (0, "Crypto")
+                if "forex" in pl:
+                    return (1, "Forex")
+                if "metal" in pl:
+                    return (2, "Metals")
+                if "indic" in pl or "index" in pl:
+                    return (3, "Indices")
+                if "energ" in pl or "oil" in pl:
+                    return (4, "Energies")
+                return (5, "Other")
+
+            popular_ordered = [f"{b}{active_suffix}" for b in ["BTCUSD", "ETHUSD", "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "XAUUSD", "US30", "USTEC", "US500", "USOIL"]]
+            pop_rank = {sym: idx for idx, sym in enumerate(popular_ordered)}
+
+            tradable.sort(key=lambda s: (pop_rank.get(s.name, 9999), _cat_rank(getattr(s, "path", ""))[0], not s.visible, s.name))
+            selected = tradable[:limit]
+
+            return [
+                {
+                    "name": s.name,
+                    "description": getattr(s, "description", "") or "",
+                    "path": getattr(s, "path", "") or "",
+                    "category": _cat_rank(getattr(s, "path", ""))[1],
+                }
+                for s in selected
+            ]
+
     def get_positions(self) -> List[Dict[str, Any]]:
         with self._lock:
             ok, msg = self.ensure_initialized()

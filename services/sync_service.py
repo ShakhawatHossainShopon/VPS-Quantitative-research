@@ -12,6 +12,7 @@ from services.risk_model_service import risk_model_service
 from services.strategy_service import strategy_service
 from services.daily_drawdown_service import daily_drawdown_service
 from services.position_sizer_service import position_sizer_service
+from services.backtest_service import backtest_service
 
 logger = get_logger("services.sync_service")
 
@@ -22,6 +23,9 @@ class SyncService:
         self._thread: Optional[threading.Thread] = None
         self._tick_count = 0
         self._last_symbols_sync = 0.0
+        self._last_catalog_sync = 0.0
+        self._bt_lock = threading.Lock()
+        self._active_backtest_ids = set()
         self._session = requests.Session()
 
     def start(self) -> None:
@@ -82,6 +86,7 @@ class SyncService:
         account = None
         positions: List[Dict[str, Any]] = []
         symbols: Optional[List[Dict[str, Any]]] = None
+        mt5_symbols_catalog: Optional[List[Dict[str, Any]]] = None
         mt5_error = None
 
         try:
@@ -90,6 +95,9 @@ class SyncService:
             if self._tick_count == 1 or (time.time() - self._last_symbols_sync) >= 30:
                 symbols = mt5_service.get_symbols(limit=120)
                 self._last_symbols_sync = time.time()
+            if self._tick_count == 1 or (time.time() - self._last_catalog_sync) >= 300:
+                mt5_symbols_catalog = mt5_service.get_tradable_symbol_catalog(limit=150)
+                self._last_catalog_sync = time.time()
         except Exception as exc:
             mt5_error = str(exc)
             logger.warning("MT5 telemetry error during sync: %s", exc)
@@ -130,6 +138,8 @@ class SyncService:
         }
         if symbols is not None:
             payload["symbols"] = symbols
+        if mt5_symbols_catalog is not None:
+            payload["mt5_symbols"] = mt5_symbols_catalog
         if self._tick_count == 1 or (self._tick_count % 10 == 0):
             try:
                 payload["risk_models"] = risk_model_service.list_models()
@@ -151,6 +161,7 @@ class SyncService:
         sync_ok = False
         sync_error = None
         pending_commands: List[Dict[str, Any]] = []
+        pending_backtest_jobs: List[Dict[str, Any]] = []
 
         if settings.API_BASE_URL and settings.VPS_API_KEY:
             try:
@@ -166,6 +177,7 @@ class SyncService:
                         sync_ok = True
                         resp_data = body.get("data") or {}
                         pending_commands = resp_data.get("pending_commands") or []
+                        pending_backtest_jobs = resp_data.get("pending_backtest_jobs") or []
                         remote_mode = resp_data.get("vps_mode")
                         if remote_mode:
                             norm_remote = settings.normalize_mode(remote_mode)
@@ -199,7 +211,79 @@ class SyncService:
         for cmd in pending_commands:
             self._execute_remote_command(cmd)
 
-        return {"sync_ok": sync_ok, "sync_error": sync_error, "commands_executed": len(pending_commands)}
+        for job in pending_backtest_jobs:
+            self._dispatch_backtest_job(job)
+
+        return {
+            "sync_ok": sync_ok,
+            "sync_error": sync_error,
+            "commands_executed": len(pending_commands),
+            "backtest_jobs_dispatched": len(pending_backtest_jobs),
+        }
+
+    def _dispatch_backtest_job(self, job: Dict[str, Any]) -> None:
+        job_id = job.get("id")
+        if not job_id:
+            return
+        with self._bt_lock:
+            if job_id in self._active_backtest_ids:
+                return
+            self._active_backtest_ids.add(job_id)
+
+        t = threading.Thread(
+            target=self._run_backtest_job_worker,
+            args=(job,),
+            name=f"backtest-job-{job_id}",
+            daemon=True,
+        )
+        t.start()
+
+    def _run_backtest_job_worker(self, job: Dict[str, Any]) -> None:
+        job_id = job.get("id")
+        status = "FAILED"
+        result_payload: Any = None
+        error_msg: Optional[str] = None
+
+        try:
+            cfg = job.get("config") or {}
+            run_cfg = {
+                "symbol": job.get("symbol") or cfg.get("symbol"),
+                "timeframe": job.get("timeframe") or cfg.get("timeframe"),
+                "date_from": job.get("date_from") or cfg.get("date_from"),
+                "date_to": job.get("date_to") or cfg.get("date_to"),
+                "auto_rollover": bool(cfg.get("auto_rollover", False)),
+                "strategy_id": cfg.get("strategy_id") or "ema_trend_pullback_atr",
+                "strategy_config": cfg.get("strategy_config") or {},
+                "risk_model_id": cfg.get("risk_model_id") or "four_step_dynamic_risk_model",
+                "risk_config": cfg.get("risk_config") or {},
+                "daily_drawdown_id": cfg.get("daily_drawdown_id") or "daily_trade_safeguard",
+                "daily_drawdown_config": cfg.get("daily_drawdown_config") or {},
+                "position_sizer_id": cfg.get("position_sizer_id") or "universal_position_sizer",
+                "position_sizer_config": cfg.get("position_sizer_config") or {},
+            }
+            result_payload = backtest_service.run(run_cfg)
+            status = "COMPLETED"
+        except Exception as exc:
+            error_msg = str(exc)
+            logger.exception("Backtest job #%s failed: %s", job_id, exc)
+        finally:
+            try:
+                requests.post(
+                    f"{settings.API_BASE_URL}/backtest/report",
+                    json={
+                        "job_id": job_id,
+                        "status": status,
+                        "result": result_payload,
+                        "error_message": error_msg,
+                    },
+                    headers=self._headers(),
+                    timeout=20,
+                )
+                logger.info("Reported backtest job #%s -> %s", job_id, status)
+            except Exception as rep_exc:
+                logger.warning("Failed reporting backtest job #%s: %s", job_id, rep_exc)
+            with self._bt_lock:
+                self._active_backtest_ids.discard(job_id)
 
     def _execute_remote_command(self, cmd: Dict[str, Any]) -> None:
         cmd_id = cmd.get("id")
