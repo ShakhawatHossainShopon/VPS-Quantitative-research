@@ -26,7 +26,9 @@ class PositionSizerService:
         model_id: str = "universal_position_sizer",
     ) -> Dict[str, Any]:
         """Read-only live MT5 position sizing preview (never places orders)."""
-        mt5_service.ensure_connected()
+        ok, err = mt5_service.ensure_initialized()
+        if not ok:
+            raise RuntimeError(err)
         resolved_sym, info = mt5_service.resolve_symbol(symbol)
         if not info:
             raise ValueError(f"MT5 symbol '{symbol}' not found")
