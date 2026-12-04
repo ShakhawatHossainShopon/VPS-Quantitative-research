@@ -74,11 +74,11 @@
         <div class="grid grid-cols-3 gap-2 shrink-0 text-center">
           <div class="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
             <div class="text-[10px] font-bold uppercase text-slate-400">Default Capital</div>
-            <div class="text-sm font-extrabold font-mono text-slate-900">$200</div>
+            <div class="text-sm font-extrabold font-mono text-slate-900">$600</div>
           </div>
           <div class="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2">
             <div class="text-[10px] font-bold uppercase text-emerald-700">Profit Target</div>
-            <div class="text-sm font-extrabold font-mono text-emerald-700">$400</div>
+            <div class="text-sm font-extrabold font-mono text-emerald-700">$1,200</div>
           </div>
           <div class="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2">
             <div class="text-[10px] font-bold uppercase text-amber-700">Terminal Floor</div>
@@ -93,8 +93,8 @@
           <p class="text-slate-600 mt-1">সিগন্যাল সবসময় সর্বশেষ <strong>Closed Candle (<code>df.iloc[-2]</code>)</strong>-এ হিসাব হবে। কখনো রানিং ক্যান্ডেল (<code>iloc[-1]</code>) দিয়ে এন্ট্রি নেওয়া যাবে না।</p>
         </div>
         <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3">
-          <div class="font-bold text-slate-900">২. 4-Step Risk ($200/$400/$0)</div>
-          <p class="text-slate-600 mt-1">Profit ও Drawdown দুই দিকেই <code>$20 &rarr; $15 &rarr; $10 &rarr; $5</code> রিস্ক (টানা ১৬ লসে $0 ফ্লোর প্রটেকশন)। স্ট্র্যাটেজি নিজে লট হিসাব করবে না।</p>
+          <div class="font-bold text-slate-900">২. 4-Step Risk ($600/$1200/$0)</div>
+          <p class="text-slate-600 mt-1">Profit ও Drawdown দুই দিকেই <code>$60 &rarr; $45 &rarr; $30 &rarr; $15</code> রিস্ক (টানা ১৬ লসে $0 ফ্লোর প্রটেকশন)। স্ট্র্যাটেজি নিজে লট হিসাব করবে না।</p>
         </div>
         <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3">
           <div class="font-bold text-slate-900">৩. Universal Position Sizer</div>
@@ -265,9 +265,9 @@ def compute_research_indicators(df: pd.DataFrame, rsi_period: int = 14, atr_peri
     d["atr"] = tr.ewm(alpha=1.0 / atr_period, adjust=False).mean()
     return d
 
-# ৪-পিলার (Capital $200, Target $400, Floor $0) দিয়ে রিসার্চ সিমুলেশন
+# ৪-পিলার (Capital $600, Target $1200, Floor $0) দিয়ে রিসার্চ সিমুলেশন
 df = compute_research_indicators(raw_df)
-risk_model = FourStepDynamicRiskModel()           # Default: $200 Capital / $400 Target / $0 Floor
+risk_model = FourStepDynamicRiskModel()           # Default: $600 Capital / $1200 Target / $0 Floor
 sizer = UniversalPositionSizer({"risk_tolerance": 2.0})
 safeguard = DailyTradeSafeguard()                 # 03:00 AM BDT reset, 6 trades, 4 losses, 40% WR
 
@@ -605,7 +605,7 @@ git pull origin main
 ### STRICT NON-NEGOTIABLE ARCHITECTURE &amp; DOMAIN RULES:
 - Backend follows strict 4-file modular Python MVC (`models/`, `services/`, `controllers/`, `routes/`). NEVER break `core/router_registry.py` or `main.py`.
 - All 3 companion Quant Pillars are LOCKED and must NEVER be altered when adding a strategy:
-  1) `quant/risk_management_model/four_step_dynamic_risk_model.py` (Default: `allocated_capital=200.0`, `profit_target=400.0`, `terminal_floor=0.0`, 4 Profit + 4 DD steps `$20/$15/$10/$5`, 16-loss survival, open-risk deduction).
+  1) `quant/risk_management_model/four_step_dynamic_risk_model.py` (Default: `allocated_capital=600.0`, `profit_target=1200.0`, `terminal_floor=0.0`, 4 Profit + 4 DD steps `$60/$45/$30/$15`, 16-loss survival, open-risk deduction).
   2) `quant/position_sizing/universal_position_sizer.py` (`[target_risk - 2, target_risk]`, highest valid lot &lt;= target_risk, `RISK_RANGE_NOT_MATCHED` alert).
   3) `quant/daily_drawdown/daily_trade_safeguard.py` (`03:00 AM BDT` reset, `max_trades_daily=6`, `max_daily_losses=4`, `WR &gt;= 40%` after `5` trades).
 - Live Engine Hard Rules: `1 Asset = 1 Active Algo`, unique `magic_number` isolation, Option A Pause/Stop, zero-repaint closed-candle evaluation (`df.iloc[-2]` ONLY — never `iloc[-1]`).
@@ -640,7 +640,7 @@ git pull origin main
      `from quant.lab_env import setup_quant_lab, connect_mt5, get_symbol_spec, get_ohlcv, get_ohlcv_range, get_tick`
 2. **বাকি ৩টি লকড পিলার (স্ট্র্যাটেজি নিজে কখনো লট বা ব্যালেন্স হিসাব করবে না):**
    - `from quant.risk_management_model.four_step_dynamic_risk_model import FourStepDynamicRiskModel`
-     (Default: Allocated Capital = `$200`, Profit Target = `$400`, Terminal Floor = `$0`, 4 Profit &amp; 4 DD steps `$20 / $15 / $10 / $5`, 16 losses survival)
+     (Default: Allocated Capital = `$600`, Profit Target = `$1200`, Terminal Floor = `$0`, 4 Profit &amp; 4 DD steps `$60 / $45 / $30 / $15`, 16 losses survival)
    - `from quant.position_sizing.universal_position_sizer import UniversalPositionSizer`
      (`sizer.calculate(target_risk, entry_price, sl_price, symbol_spec)` -&gt; `[target_risk - 2, target_risk]` ব্যান্ডে সর্বোচ্চ বৈধ লট)
    - `from quant.daily_drawdown.daily_trade_safeguard import DailyTradeSafeguard`

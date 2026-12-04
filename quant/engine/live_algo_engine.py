@@ -1407,7 +1407,7 @@ class LiveAlgoEngine:
 
         # Hard Guard 2 (Step 15.1): sum(other active current_balance) + new_allocated <= Live MT5 Balance
         rm_cfg = payload.get("risk_config") or {}
-        new_alloc = float(rm_cfg.get("allocated_capital", 200.0))
+        new_alloc = float(rm_cfg.get("allocated_capital", 600.0))
         used_capital = self._get_other_active_used_capital(client_id)
 
         live_bal, _ = _get_live_balance_usd()
