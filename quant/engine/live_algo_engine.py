@@ -161,6 +161,10 @@ class LiveAlgoEngine:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_live_algo_events_client ON live_algo_events(client_id, id)"
             )
+            # Safe idempotent migration for Step 14.1 rich live supervision cache column
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(live_algo_clients)").fetchall()}
+            if "last_supervision_json" not in cols:
+                conn.execute("ALTER TABLE live_algo_clients ADD COLUMN last_supervision_json TEXT")
         logger.info("LiveAlgoEngine SQLite tables initialized in vps.db")
 
     # ---------- Daemon Lifecycle ----------
@@ -589,6 +593,112 @@ class LiveAlgoEngine:
                 except Exception as exc:
                     logger.warning("LiveAlgoEngine tick error on client #%s: %s", row["client_id"], exc)
 
+    def _build_risk_overview(
+        self,
+        rm: Any,
+        open_pos: List[Dict[str, Any]],
+        open_risk: float,
+        floating_pnl: float,
+        live_bal: Optional[float],
+    ) -> Dict[str, Any]:
+        allocated = round(float(rm.allocated_capital), 2)
+        cycle_bal = round(float(rm.current_balance), 2)
+        realized_total = round(float(rm.locked_profit_total) + float(rm.realized_pnl), 2)
+        valuation_bal = round(allocated + realized_total + float(floating_pnl), 2)
+        effective_bal = round(cycle_bal - float(open_risk), 2)
+        profit_target = round(float(rm.profit_target), 2)
+        terminal_floor = round(float(rm.terminal_floor), 2)
+        rr = float(rm.rr_ratio)
+
+        tier = rm.get_tier(effective_bal)
+        mode = str(tier.get("mode") or "Base Balance")
+        step_name = str(tier.get("step_name") or f"Base ({allocated:,.0f})")
+
+        active_tier_type = "base"
+        active_step_num = 0
+        if rm.halted or effective_bal >= profit_target:
+            if rm.halt_reason == "PROFIT_TARGET_REACHED" or effective_bal >= profit_target:
+                active_tier_type = "target"
+            else:
+                active_tier_type = "floor"
+        elif effective_bal <= terminal_floor:
+            active_tier_type = "floor"
+        elif effective_bal == allocated:
+            active_tier_type = "base"
+            active_step_num = 1
+        elif mode == "Profit Scaling":
+            active_tier_type = "profit"
+            for t in rm.profit_tiers:
+                if t["min"] <= effective_bal < t["max"]:
+                    active_step_num = int(t["step"])
+                    break
+        elif mode == "Drawdown Defense":
+            active_tier_type = "dd"
+            for t in rm.dd_tiers:
+                if t["min"] < effective_bal <= t["max"]:
+                    active_step_num = int(t["step"])
+                    break
+
+        next_info = rm.get_next_risk(open_trades_count=len(open_pos), open_risk_amount=open_risk)
+        next_risk = round(float(next_info.get("risk_amount", 0.0)), 2)
+        next_reward = round(next_risk * rr, 2)
+
+        profit_tiers_out = [
+            {
+                "step": int(t["step"]),
+                "min": round(float(t["min"]), 2),
+                "max": round(float(t["max"]), 2),
+                "cushion": round(float(t["cushion"]), 2),
+                "risk": round(float(t["risk"]), 2),
+                "reward": round(float(t["risk"]) * rr, 2),
+                "is_active": (active_tier_type == "profit" and active_step_num == int(t["step"]))
+                or (active_tier_type == "base" and int(t["step"]) == 1),
+            }
+            for t in rm.profit_tiers
+        ]
+        dd_tiers_out = [
+            {
+                "step": int(t["step"]),
+                "max": round(float(t["max"]), 2),
+                "min": round(float(t["min"]), 2),
+                "cushion": round(float(t["cushion"]), 2),
+                "risk": round(float(t["risk"]), 2),
+                "reward": round(float(t["risk"]) * rr, 2),
+                "is_active": (active_tier_type == "dd" and active_step_num == int(t["step"])),
+            }
+            for t in rm.dd_tiers
+        ]
+
+        return {
+            "allocated_capital": allocated,
+            "current_balance": valuation_bal,
+            "cycle_balance": cycle_bal,
+            "effective_balance": effective_bal,
+            "open_risk_amount": round(float(open_risk), 2),
+            "realized_pnl": realized_total,
+            "floating_pnl": round(float(floating_pnl), 2),
+            "locked_profit_total": round(float(rm.locked_profit_total), 2),
+            "cycle_number": int(rm.cycle_number),
+            "profit_target": profit_target,
+            "terminal_floor": terminal_floor,
+            "distance_to_target": round(max(0.0, profit_target - cycle_bal), 2),
+            "distance_to_floor": round(max(0.0, cycle_bal - terminal_floor), 2),
+            "pct_of_main_balance": round((100.0 * allocated / live_bal), 2) if live_bal and live_bal > 0 else None,
+            "active_mode": mode,
+            "active_step_name": step_name,
+            "active_tier_type": active_tier_type,
+            "active_step_number": active_step_num,
+            "next_trade_risk": next_risk,
+            "next_target_reward": next_reward,
+            "rr_ratio": rr,
+            "max_open_trades": int(rm.max_open_trades),
+            "open_trades_count": len(open_pos),
+            "halted": bool(rm.halted),
+            "halt_reason": rm.halt_reason,
+            "profit_tiers": profit_tiers_out,
+            "dd_tiers": dd_tiers_out,
+        }
+
     def _process_client_tick(self, row: Dict[str, Any], dt_sec: int, trade_allowed: bool, is_cent: bool) -> None:
         client_id = int(row["client_id"])
         status = str(row["status"])
@@ -613,25 +723,30 @@ class LiveAlgoEngine:
 
         # 2. Fetch symbol spec + open positions for this magic_number
         resolved_sym, sym_info, symbol_spec = self._get_symbol_spec(str(row["symbol"]))
-        open_pos, open_risk_usd, _ = self._get_open_positions_for_magic(magic, is_cent, symbol_spec)
+        open_pos, open_risk_usd, floating_pnl = self._get_open_positions_for_magic(magic, is_cent, symbol_spec)
 
-        # 3. Refresh Live Market & Strategy Brain
+        # 3. Refresh Live Market, Strategy Supervision & 90-bar Price Chart (non-STOPPED clients)
         tf = str(row["timeframe"]).upper()
-        tf_const, _ = TIMEFRAME_MAP.get(tf, (mt5.TIMEFRAME_M5, 300))
-        rates = mt5.copy_rates_from_pos(resolved_sym, tf_const, 0, 120)
-        tick = mt5.symbol_info_tick(resolved_sym)
+        tf_const, tf_sec = TIMEFRAME_MAP.get(tf, (mt5.TIMEFRAME_M5, 300))
+        rates = mt5.copy_rates_from_pos(resolved_sym, tf_const, 0, 140) if status != "STOPPED" else None
+        tick = mt5.symbol_info_tick(resolved_sym) if status != "STOPPED" else None
 
         last_market = _safe_json_loads(row.get("last_market_json"), {})
         last_sizing = _safe_json_loads(row.get("last_sizing_json"), None)
         last_decision = _safe_json_loads(row.get("last_decision_json"), {})
         last_bar_time = row.get("last_processed_bar_time")
+        last_supervision = _safe_json_loads(row.get("last_supervision_json"), {})
 
         sig: Optional[Dict[str, Any]] = None
+        strat_sup: Optional[Dict[str, Any]] = None
+        price_chart: Optional[Dict[str, Any]] = None
+
         if rates is not None and len(rates) >= 60 and tick is not None:
             df = pd.DataFrame(rates)
             df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
             bid = float(tick.bid)
             ask = float(tick.ask)
+            digits = int(sym_info.digits)
             sig = strategy.evaluate_latest(df, bid=bid, ask=ask)
             ind = sig.get("indicators") or {}
             atr_val = float(ind.get("atr") or 0.0)
@@ -649,12 +764,27 @@ class LiveAlgoEngine:
                 "trend": ind.get("trend"),
                 "bid": bid,
                 "ask": ask,
-                "spread": round(spread_now, int(sym_info.digits)),
+                "spread": round(spread_now, digits),
                 "spread_pct_of_sl": spread_pct,
                 "signal": sig.get("signal"),
                 "reason": sig.get("reason"),
                 "updated_at": _now_iso(),
             }
+            if hasattr(strategy, "get_live_supervision"):
+                sup_raw = strategy.get_live_supervision(
+                    df,
+                    bid=bid,
+                    ask=ask,
+                    digits=digits,
+                    timeframe_seconds=tf_sec,
+                    max_bars=90,
+                )
+                price_chart = sup_raw.pop("price_chart", None)
+                now_unix = int(time.time())
+                sup_raw["next_candle_close_unix"] = ((now_unix // tf_sec) + 1) * tf_sec
+                sup_raw["timeframe"] = tf
+                sup_raw["timeframe_seconds"] = tf_sec
+                strat_sup = sup_raw
 
         # 4. Auto-recover from DAILY_PAUSED once 03:00 AM BDT daily reset clears it
         dd_chk = dd_model.can_trade()
@@ -754,6 +884,131 @@ class LiveAlgoEngine:
                                 "time": _now_iso(),
                             }
 
+        # 6. Build Real-Time Readiness Gates (YES/NO every tick using live ATR SL & UniversalPositionSizer!)
+        rm_live_chk = risk_model.get_next_risk(open_trades_count=len(open_pos), open_risk_amount=open_risk_usd)
+        dd_live_chk = dd_model.can_trade()
+        live_sl_dist = float((strat_sup or {}).get("live_sl_dist") or 0.0)
+        live_entry_ref = float(tick.ask) if tick is not None else float(last_market.get("ask") or 0.0)
+        next_target_risk = float(rm_live_chk.get("risk_amount") or 0.0)
+        if next_target_risk <= 0:
+            next_target_risk = float(risk_model.get_tier(risk_model.current_balance).get("risk") or 0.0)
+
+        if live_sl_dist > 0 and live_entry_ref > 0 and next_target_risk > 0:
+            live_sz = sizer.calculate(
+                target_risk=next_target_risk,
+                entry_price=live_entry_ref,
+                sl_price=live_entry_ref - live_sl_dist,
+                symbol_spec=symbol_spec,
+            )
+            pos_band = {
+                "in_band": bool(live_sz["matched"]),
+                "label": "YES" if live_sz["matched"] else "NO",
+                "target_risk": float(live_sz["target_risk"]),
+                "min_allowed": float(live_sz["min_allowed_risk"]),
+                "max_allowed": float(live_sz["max_allowed_risk"]),
+                "lot_size": float(live_sz["lot_size"]),
+                "closest_lot": float(live_sz.get("closest_lot", live_sz["lot_size"])),
+                "actual_risk": float(live_sz["actual_risk"]),
+                "alert_code": str(live_sz["alert_code"]),
+                "message": str(live_sz["message"]),
+            }
+        else:
+            pos_band = {
+                "in_band": False,
+                "label": "NO",
+                "target_risk": next_target_risk,
+                "min_allowed": max(0.0, round(next_target_risk - float(sizer.risk_tolerance), 2)),
+                "max_allowed": next_target_risk,
+                "lot_size": 0.0,
+                "closest_lot": 0.0,
+                "actual_risk": 0.0,
+                "alert_code": "WAITING_MARKET_DATA",
+                "message": "Waiting for live MT5 tick & ATR SL distance",
+            }
+
+        spread_chk = (strat_sup or {}).get("spread_check") or {
+            "passed": False,
+            "label": "NO",
+            "detail": "Waiting for spread data",
+        }
+        engine_ok = (status == "RUNNING") and bool(trade_allowed)
+        dd_ok = bool(dd_live_chk["allowed"])
+        rm_ok = bool(rm_live_chk["allowed"])
+        sz_ok = bool(pos_band["in_band"])
+        sp_ok = bool(spread_chk.get("passed"))
+
+        gates = [
+            {
+                "key": "engine",
+                "name": "Engine & MT5",
+                "passed": engine_ok,
+                "label": "YES" if engine_ok else "NO",
+                "detail": (
+                    "RUNNING · MT5 Algo Trading Enabled"
+                    if engine_ok
+                    else (f"Status is {status}" if status != "RUNNING" else "MT5 AutoTrading Disabled")
+                ),
+            },
+            {
+                "key": "daily_safeguard",
+                "name": "Daily Safeguard",
+                "passed": dd_ok,
+                "label": "YES" if dd_ok else "NO",
+                "detail": (
+                    f"{dd_live_chk['trades_today']}/{dd_model.cfg['max_trades_daily']}T · "
+                    f"{dd_live_chk['losses_today']}/{dd_model.cfg['max_daily_losses']}L · "
+                    f"WR {dd_live_chk['win_rate_pct']}% · {dd_live_chk['reason']}"
+                ),
+            },
+            {
+                "key": "risk_model",
+                "name": "Risk Model & Open Cap",
+                "passed": rm_ok,
+                "label": "YES" if rm_ok else "NO",
+                "detail": (
+                    f"{rm_live_chk['tier']} · Open {len(open_pos)}/{risk_model.max_open_trades} · Next ${rm_live_chk['risk_amount']:.2f}"
+                    if rm_ok
+                    else str(rm_live_chk["reason"])
+                ),
+            },
+            {
+                "key": "position_sizing",
+                "name": "Position Sizing Band",
+                "passed": sz_ok,
+                "label": "YES" if sz_ok else "NO",
+                "detail": (
+                    f"In ${pos_band['min_allowed']:.2f}–${pos_band['max_allowed']:.2f} ({pos_band['lot_size']} lot = ${pos_band['actual_risk']:.2f})"
+                    if sz_ok
+                    else f"{pos_band['alert_code']} — {pos_band['message']}"
+                ),
+            },
+            {
+                "key": "spread",
+                "name": "Spread Condition",
+                "passed": sp_ok,
+                "label": "YES" if sp_ok else "NO",
+                "detail": str(spread_chk.get("detail") or ""),
+            },
+        ]
+
+        can_trade_now = engine_ok and dd_ok and rm_ok and sz_ok and sp_ok
+        failed_gate = next((g for g in gates if not g["passed"]), None)
+        master_reason = "All 5 live execution gates PASSED — ready on next signal" if can_trade_now else f"Blocked by {failed_gate['name']}: {failed_gate['detail']}"
+
+        readiness_gates = {
+            "can_trade_now": can_trade_now,
+            "label": "YES" if can_trade_now else "NO",
+            "master_reason": master_reason,
+            "position_sizing_band": pos_band,
+            "gates": gates,
+        }
+
+        last_supervision = {
+            "strategy_supervision": strat_sup,
+            "readiness_gates": readiness_gates,
+            "price_chart": price_chart,
+        }
+
         # Persist state
         with get_connection() as conn:
             conn.execute(
@@ -761,7 +1016,7 @@ class LiveAlgoEngine:
                 UPDATE live_algo_clients
                 SET status = ?, active_seconds = ?, risk_state_json = ?, dd_state_json = ?,
                     last_processed_bar_time = ?, last_market_json = ?, last_sizing_json = ?,
-                    last_decision_json = ?, updated_at = ?
+                    last_decision_json = ?, last_supervision_json = ?, updated_at = ?
                 WHERE client_id = ?
                 """,
                 (
@@ -773,6 +1028,7 @@ class LiveAlgoEngine:
                     json.dumps(last_market),
                     json.dumps(last_sizing) if last_sizing is not None else None,
                     json.dumps(last_decision),
+                    json.dumps(last_supervision),
                     _now_iso(),
                     client_id,
                 ),
@@ -1183,6 +1439,47 @@ class LiveAlgoEngine:
                 )
 
             nxt_risk_val = float(next_risk_info.get("risk_amount", 0.0))
+            risk_overview = self._build_risk_overview(rm, open_pos, open_risk, floating_pnl, live_bal)
+            sup_blob = _safe_json_loads(r.get("last_supervision_json"), {})
+            price_chart = sup_blob.get("price_chart")
+            if isinstance(price_chart, dict) and price_chart.get("times"):
+                t_min = int(price_chart["times"][0])
+                t_max = int(price_chart["times"][-1]) + int(price_chart.get("timeframe_seconds") or 300)
+                markers: List[Dict[str, Any]] = []
+                for tr in trades[-50:]:
+                    try:
+                        ts_iso = tr.get("opened_at") or tr.get("closed_at")
+                        t_unix = int(datetime.fromisoformat(ts_iso.replace("Z", "+00:00")).timestamp())
+                    except Exception:
+                        continue
+                    if t_min <= t_unix <= t_max:
+                        markers.append(
+                            {
+                                "time_unix": t_unix,
+                                "price": float(tr.get("entry_price") or tr.get("exit_price") or 0.0),
+                                "direction": tr["direction"],
+                                "outcome": "WIN" if float(tr["pnl"]) > 0 else "LOSS",
+                                "pnl": round(float(tr["pnl"]), 2),
+                                "lot": float(tr["lot"]),
+                                "deal_ticket": int(tr["deal_ticket"]),
+                            }
+                        )
+                price_chart = {
+                    **price_chart,
+                    "open_levels": [
+                        {
+                            "ticket": p["ticket"],
+                            "direction": p["direction"],
+                            "entry": p["entry_price"],
+                            "sl": p["sl"],
+                            "tp": p["tp"],
+                            "lot": p["lot"],
+                        }
+                        for p in open_pos
+                    ],
+                    "trade_markers": markers,
+                }
+
             return {
                 "client_id": int(r["client_id"]),
                 "name": r["name"],
@@ -1229,6 +1526,10 @@ class LiveAlgoEngine:
                 "market": _safe_json_loads(r.get("last_market_json"), {}),
                 "last_sizing": _safe_json_loads(r.get("last_sizing_json"), None),
                 "last_decision": _safe_json_loads(r.get("last_decision_json"), {}),
+                "strategy_supervision": sup_blob.get("strategy_supervision"),
+                "readiness_gates": sup_blob.get("readiness_gates"),
+                "risk_overview": risk_overview,
+                "price_chart": price_chart,
                 "equity_curve": eq_curve[-200:],
                 "trades": list(reversed(trades[-100:])),
                 "events": events,
