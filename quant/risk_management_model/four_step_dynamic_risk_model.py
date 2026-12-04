@@ -7,7 +7,7 @@ Converted verbatim from verified research notebook:
 Core properties:
   - Hard-isolated Allocated Capital (independent of total MT5 account balance).
   - Symmetric 4-step Profit Scaling & 4-step Drawdown Defense ladders ($20 / $15 / $10 / $5).
-  - Exact 16-consecutive-loss survival from Allocated Capital ($2,000) to Terminal Floor ($1,800).
+  - Exact 16-consecutive-loss survival from Allocated Capital ($200) to Terminal Floor ($0); Profit Target $400.
   - Open-risk awareness via effective_balance = current_balance - open_risk_amount.
   - Enforces max_open_trades, terminal_floor cap, default HALT at target/floor, and manual rollover().
 """
@@ -27,22 +27,22 @@ DESCRIPTION = (
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "allocated_capital": 2000.0,
-    "profit_target": 2200.0,
-    "terminal_floor": 1800.0,
+    "allocated_capital": 200.0,
+    "profit_target": 400.0,
+    "terminal_floor": 0.0,
     "rr_ratio": 1.5,
     "max_open_trades": 1,
     "profit_tiers": [
-        {"step": 1, "min": 2000.0, "max": 2080.0, "cushion": 80.0, "risk": 20.0},
-        {"step": 2, "min": 2080.0, "max": 2140.0, "cushion": 60.0, "risk": 15.0},
-        {"step": 3, "min": 2140.0, "max": 2180.0, "cushion": 40.0, "risk": 10.0},
-        {"step": 4, "min": 2180.0, "max": 2200.0, "cushion": 20.0, "risk": 5.0},
+        {"step": 1, "min": 200.0, "max": 280.0, "cushion": 80.0, "risk": 20.0},
+        {"step": 2, "min": 280.0, "max": 340.0, "cushion": 60.0, "risk": 15.0},
+        {"step": 3, "min": 340.0, "max": 380.0, "cushion": 40.0, "risk": 10.0},
+        {"step": 4, "min": 380.0, "max": 400.0, "cushion": 20.0, "risk": 5.0},
     ],
     "dd_tiers": [
-        {"step": 1, "max": 2000.0, "min": 1920.0, "cushion": -80.0, "risk": 20.0},
-        {"step": 2, "max": 1920.0, "min": 1860.0, "cushion": -60.0, "risk": 15.0},
-        {"step": 3, "max": 1860.0, "min": 1820.0, "cushion": -40.0, "risk": 10.0},
-        {"step": 4, "max": 1820.0, "min": 1800.0, "cushion": -20.0, "risk": 5.0},
+        {"step": 1, "max": 200.0, "min": 120.0, "cushion": -80.0, "risk": 20.0},
+        {"step": 2, "max": 120.0, "min": 60.0, "cushion": -60.0, "risk": 15.0},
+        {"step": 3, "max": 60.0, "min": 20.0, "cushion": -40.0, "risk": 10.0},
+        {"step": 4, "max": 20.0, "min": 0.0, "cushion": -20.0, "risk": 5.0},
     ],
 }
 
@@ -54,7 +54,7 @@ CONFIG_SCHEMA: Dict[str, Any] = {
             "type": "number",
             "step": 10,
             "min": 1,
-            "default": 2000.0,
+            "default": 200.0,
             "help": "Isolated starting balance allocated to this Algo Client (independent of total MT5 balance).",
         },
         {
@@ -63,7 +63,7 @@ CONFIG_SCHEMA: Dict[str, Any] = {
             "type": "number",
             "step": 10,
             "min": 1,
-            "default": 2200.0,
+            "default": 400.0,
             "help": "Upper cycle balance target that triggers Profit Target Halt (ready for rollover).",
         },
         {
@@ -72,7 +72,7 @@ CONFIG_SCHEMA: Dict[str, Any] = {
             "type": "number",
             "step": 10,
             "min": 0,
-            "default": 1800.0,
+            "default": 0.0,
             "help": "Hard lower balance floor protecting allocated capital.",
         },
         {
