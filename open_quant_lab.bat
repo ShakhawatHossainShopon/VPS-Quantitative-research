@@ -7,6 +7,7 @@ jupyter lab ^
   --ContentsManager.hide_globs=strategies ^
   --ContentsManager.hide_globs=risk_management_model ^
   --ContentsManager.hide_globs=daily_drawdown ^
+  --ContentsManager.hide_globs=position_sizing ^
   --ContentsManager.hide_globs=__init__.py ^
   --ContentsManager.hide_globs=lab_env.py ^
   --ContentsManager.hide_globs=__pycache__ ^
