@@ -1,0 +1,1250 @@
+"""
+Live Real Algo Client Execution Engine (`quant/engine/live_algo_engine.py`)
+-------------------------------------------------------------------------
+Executes live 4-pillar autonomous trading clients locally on MetaTrader 5 with:
+  - Strict 1 Asset = 1 Active Algo Client enforcement
+  - Total Capital Allocation Guard: sum(allocated_capital) <= Live MT5 Balance
+  - Strict unique MT5 `magic_number` isolation (`810000 + client_id`)
+  - Idempotent closed-deal reconciliation (`deal_ticket` PRIMARY KEY in data/vps.db)
+  - Option A Pause/Stop (halts new entries; existing open trades managed by broker SL/TP)
+  - Separate confirmed `FORCE_CLOSE_OPEN` closing ONLY this client's `magic_number`
+  - Anti-duplicate closed-candle guard (`last_processed_bar_time`)
+  - Auto-recovery from `DAILY_PAUSED` after `03:00 AM BDT` daily reset
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import MetaTrader5 as mt5
+import pandas as pd
+
+from core.database import get_connection
+from core.logger import get_logger
+from quant.daily_drawdown import create_daily_drawdown_model
+from quant.daily_drawdown.daily_trade_safeguard import BDT_TZ, DailyTradeSafeguard
+from quant.engine.backtest_engine import TIMEFRAME_MAP
+from quant.position_sizing import create_position_sizer
+from quant.risk_management_model import create_risk_model
+from quant.risk_management_model.four_step_dynamic_risk_model import FourStepDynamicRiskModel
+from quant.strategies import create_strategy
+from services.mt5_service import mt5_service
+
+logger = get_logger("quant.engine.live_algo_engine")
+
+ACTIVE_STATUSES = ("RUNNING", "PAUSED", "DAILY_PAUSED", "TARGET_HALTED", "FLOOR_HALTED")
+MAGIC_BASE = 810000
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_json_loads(raw: Optional[str], fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except Exception:
+        return fallback
+
+
+def get_mt5_account_mode() -> str:
+    """Return 'DEMO', 'REAL', 'CONTEST', or 'UNKNOWN' from live MT5 account_info()."""
+    try:
+        ok, _ = mt5_service.ensure_initialized()
+        if not ok:
+            return "UNKNOWN"
+        acc = mt5.account_info()
+        if acc is None:
+            return "UNKNOWN"
+        tm = int(getattr(acc, "trade_mode", -1))
+        if tm == mt5.ACCOUNT_TRADE_MODE_DEMO:
+            return "DEMO"
+        if tm == mt5.ACCOUNT_TRADE_MODE_REAL:
+            return "REAL"
+        if tm == mt5.ACCOUNT_TRADE_MODE_CONTEST:
+            return "CONTEST"
+        return "UNKNOWN"
+    except Exception:
+        return "UNKNOWN"
+
+
+def _get_live_balance_usd() -> Tuple[Optional[float], bool]:
+    """Return (balance_usd, is_cent) from live MT5 account_info()."""
+    ok, _ = mt5_service.ensure_initialized()
+    if not ok:
+        return None, False
+    acc = mt5.account_info()
+    if acc is None:
+        return None, False
+    curr = (getattr(acc, "currency", "") or "").upper()
+    is_cent = curr in ("USC", "CENT", "EUC", "GBC", "USX")
+    raw_bal = float(getattr(acc, "balance", 0.0) or 0.0)
+    return (round(raw_bal / 100.0, 2) if is_cent else round(raw_bal, 2)), is_cent
+
+
+class LiveAlgoEngine:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_tick_ts = time.time()
+        self._init_tables()
+
+    # ---------- Local SQLite Schema inside C:\mt5-vps\data\vps.db ----------
+    def _init_tables(self) -> None:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_algo_clients (
+                    client_id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    magic_number INTEGER NOT NULL UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'RUNNING',
+                    started_at TEXT,
+                    active_seconds INTEGER NOT NULL DEFAULT 0,
+                    config_json TEXT NOT NULL,
+                    risk_state_json TEXT NOT NULL,
+                    dd_state_json TEXT NOT NULL,
+                    last_processed_bar_time TEXT,
+                    last_market_json TEXT,
+                    last_sizing_json TEXT,
+                    last_decision_json TEXT,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_algo_trades (
+                    deal_ticket INTEGER PRIMARY KEY,
+                    client_id INTEGER NOT NULL,
+                    position_ticket INTEGER,
+                    direction TEXT NOT NULL,
+                    lot REAL NOT NULL,
+                    entry_price REAL,
+                    exit_price REAL,
+                    sl_price REAL,
+                    tp_price REAL,
+                    pnl REAL NOT NULL,
+                    risk_tier TEXT,
+                    risk_amount REAL,
+                    balance_after REAL,
+                    opened_at TEXT,
+                    closed_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_algo_trades_client ON live_algo_trades(client_id, deal_ticket)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_algo_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_id INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'info',
+                    message TEXT NOT NULL,
+                    payload_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_algo_events_client ON live_algo_events(client_id, id)"
+            )
+        logger.info("LiveAlgoEngine SQLite tables initialized in vps.db")
+
+    # ---------- Daemon Lifecycle ----------
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._last_tick_ts = time.time()
+            self._thread = threading.Thread(target=self._run_loop, name="live-algo-engine", daemon=True)
+            self._thread.start()
+            logger.info("LiveAlgoEngine daemon thread started (3s tick)")
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+        logger.info("LiveAlgoEngine daemon thread stopped")
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.tick_once()
+            except Exception as exc:
+                logger.exception("Unhandled error in LiveAlgoEngine loop: %s", exc)
+            self._stop_event.wait(3.0)
+
+    # ---------- Event Logging (Auto-pruned to latest 200 per client) ----------
+    def _log_event(
+        self,
+        client_id: int,
+        event_type: str,
+        severity: str,
+        message: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = _now_iso()
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_algo_events (client_id, event_type, severity, message, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(client_id),
+                    str(event_type),
+                    str(severity),
+                    str(message),
+                    json.dumps(payload) if payload is not None else None,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM live_algo_events
+                WHERE client_id = ? AND id NOT IN (
+                    SELECT id FROM live_algo_events WHERE client_id = ? ORDER BY id DESC LIMIT 200
+                )
+                """,
+                (int(client_id), int(client_id)),
+            )
+
+    # ---------- Model Restoration Helpers ----------
+    def _load_risk_model(self, config: Dict[str, Any], risk_state: Dict[str, Any]) -> Any:
+        rm_id = str(config.get("risk_model_id") or "four_step_dynamic_risk_model")
+        if rm_id == "four_step_dynamic_risk_model" and risk_state:
+            return FourStepDynamicRiskModel.from_dict(risk_state)
+        return create_risk_model(rm_id, config.get("risk_config") or {})
+
+    def _load_dd_model(self, config: Dict[str, Any], dd_state: Dict[str, Any]) -> Any:
+        dd_id = str(config.get("daily_drawdown_id") or "daily_trade_safeguard")
+        if dd_id == "daily_trade_safeguard" and dd_state:
+            return DailyTradeSafeguard.from_dict(dd_state)
+        return create_daily_drawdown_model(dd_id, config.get("daily_drawdown_config") or {})
+
+    def _get_symbol_spec(self, symbol: str) -> Tuple[str, Any, Dict[str, Any]]:
+        resolved_sym, info = mt5_service.resolve_symbol(symbol)
+        if not info:
+            raise ValueError(f"MT5 symbol '{symbol}' not available")
+        mt5.symbol_select(resolved_sym, True)
+        spec = {
+            "symbol": resolved_sym,
+            "tick_size": float(info.trade_tick_size),
+            "tick_value": float(info.trade_tick_value),
+            "volume_min": float(info.volume_min),
+            "volume_max": float(info.volume_max),
+            "volume_step": float(info.volume_step),
+            "point": float(info.point),
+            "digits": int(info.digits),
+        }
+        return resolved_sym, info, spec
+
+    def _get_open_positions_for_magic(
+        self, magic_number: int, is_cent: bool, symbol_spec: Optional[Dict[str, Any]] = None
+    ) -> Tuple[List[Dict[str, Any]], float, float]:
+        """Return (positions_list, total_open_risk_usd, total_floating_pnl_usd) strictly for magic_number."""
+        positions = mt5.positions_get() or ()
+        matched: List[Dict[str, Any]] = []
+        total_risk = 0.0
+        total_float = 0.0
+
+        for p in positions:
+            if int(getattr(p, "magic", 0)) != int(magic_number):
+                continue
+            raw_pnl = float(p.profit) + float(p.swap)
+            pnl_usd = round(raw_pnl / 100.0, 2) if is_cent else round(raw_pnl, 2)
+            total_float += pnl_usd
+
+            # Compute committed open risk from entry -> SL
+            pos_risk = 0.0
+            if float(p.sl) > 0:
+                spec = symbol_spec
+                if not spec or spec.get("symbol") != p.symbol:
+                    si = mt5.symbol_info(p.symbol)
+                    if si and si.trade_tick_size > 0 and si.trade_tick_value > 0:
+                        spec = {"tick_size": float(si.trade_tick_size), "tick_value": float(si.trade_tick_value)}
+                if spec and spec["tick_size"] > 0 and spec["tick_value"] > 0:
+                    sl_dist = abs(float(p.price_open) - float(p.sl))
+                    raw_risk = (sl_dist / spec["tick_size"]) * spec["tick_value"] * float(p.volume)
+                    pos_risk = round(raw_risk / 100.0, 2) if is_cent else round(raw_risk, 2)
+            total_risk += pos_risk
+
+            matched.append(
+                {
+                    "ticket": int(p.ticket),
+                    "symbol": p.symbol,
+                    "direction": "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL",
+                    "lot": float(p.volume),
+                    "entry_price": float(p.price_open),
+                    "current_price": float(p.price_current),
+                    "sl": float(p.sl),
+                    "tp": float(p.tp),
+                    "open_risk_usd": pos_risk,
+                    "floating_pnl": pnl_usd,
+                    "opened_at": datetime.fromtimestamp(int(p.time), tz=timezone.utc).isoformat(),
+                    "magic": int(p.magic),
+                    "comment": str(p.comment or ""),
+                }
+            )
+        return matched, round(total_risk, 2), round(total_float, 2)
+
+    # ---------- Order Execution (Isolated by Unique Magic Number + Auto Filling + order_check) ----------
+    def _send_algo_order(
+        self,
+        client_id: int,
+        magic_number: int,
+        symbol: str,
+        direction: str,
+        lot: float,
+        sl: float,
+        tp: float,
+        tier_label: str,
+    ) -> Dict[str, Any]:
+        resolved_sym, sym_info = mt5_service.resolve_symbol(symbol)
+        mt5.symbol_select(resolved_sym, True)
+        tick = mt5.symbol_info_tick(resolved_sym)
+        if tick is None or (tick.ask == 0 and tick.bid == 0):
+            raise RuntimeError(f"No live MT5 tick available for {resolved_sym}")
+
+        dir_up = direction.strip().upper()
+        order_type = mt5.ORDER_TYPE_BUY if dir_up == "BUY" else mt5.ORDER_TYPE_SELL
+        price = float(tick.ask) if dir_up == "BUY" else float(tick.bid)
+        digits = int(sym_info.digits)
+        tier_short = (tier_label or "BASE").replace(" ", "")[:16]
+        comment = f"ALGO#{client_id}|{tier_short}"[:31]
+
+        base_req: Dict[str, Any] = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": resolved_sym,
+            "volume": float(lot),
+            "type": order_type,
+            "price": round(price, digits),
+            "deviation": 30,
+            "magic": int(magic_number),
+            "comment": comment,
+            "type_time": mt5.ORDER_TIME_GTC,
+        }
+        if sl and float(sl) > 0:
+            base_req["sl"] = round(float(sl), digits)
+        if tp and float(tp) > 0:
+            base_req["tp"] = round(float(tp), digits)
+
+        last_err = "Unknown MT5 order error"
+        for fill_mode in mt5_service._candidate_filling_modes(sym_info):
+            req = dict(base_req)
+            req["type_filling"] = fill_mode
+
+            chk = mt5.order_check(req)
+            if chk is not None and chk.retcode not in (0, mt5.TRADE_RETCODE_DONE):
+                if chk.retcode == mt5.TRADE_RETCODE_INVALID_FILL:
+                    continue
+                last_err = f"order_check failed (retcode={chk.retcode}): {chk.comment}"
+                # Some demo brokers return retcode != 0 on order_check for valid filling, only hard-fail on margin/stop errors
+                if chk.retcode in (
+                    mt5.TRADE_RETCODE_NO_MONEY,
+                    mt5.TRADE_RETCODE_INVALID_STOPS,
+                    mt5.TRADE_RETCODE_INVALID_VOLUME,
+                    mt5.TRADE_RETCODE_MARKET_CLOSED,
+                    mt5.TRADE_RETCODE_TRADE_DISABLED,
+                ):
+                    raise RuntimeError(last_err)
+
+            res = mt5.order_send(req)
+            if res is None:
+                last_err = f"order_send returned None: {mt5.last_error()}"
+                continue
+            if res.retcode == mt5.TRADE_RETCODE_DONE:
+                return {
+                    "order_ticket": int(res.order),
+                    "deal_ticket": int(res.deal),
+                    "symbol": resolved_sym,
+                    "direction": dir_up,
+                    "lot": float(res.volume),
+                    "price": float(res.price),
+                    "sl": base_req.get("sl"),
+                    "tp": base_req.get("tp"),
+                    "magic": int(magic_number),
+                    "comment": comment,
+                }
+            if res.retcode == mt5.TRADE_RETCODE_INVALID_FILL:
+                last_err = f"Invalid filling mode {fill_mode}"
+                continue
+            raise RuntimeError(f"order_send rejected (retcode={res.retcode}): {res.comment}")
+
+        raise RuntimeError(last_err)
+
+    def _force_close_magic_positions(self, client_id: int, magic_number: int) -> List[Dict[str, Any]]:
+        """Close ONLY open MT5 positions matching client's magic_number."""
+        ok, err = mt5_service.ensure_initialized()
+        if not ok:
+            raise RuntimeError(err)
+
+        positions = mt5.positions_get() or ()
+        closed: List[Dict[str, Any]] = []
+        for pos in positions:
+            if int(getattr(pos, "magic", 0)) != int(magic_number):
+                continue
+            sym_info = mt5.symbol_info(pos.symbol)
+            mt5.symbol_select(pos.symbol, True)
+            tick = mt5.symbol_info_tick(pos.symbol)
+            if tick is None:
+                raise RuntimeError(f"No live tick to close position #{pos.ticket} ({pos.symbol})")
+
+            is_buy = pos.type == mt5.POSITION_TYPE_BUY
+            close_type = mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY
+            close_price = float(tick.bid) if is_buy else float(tick.ask)
+
+            req = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "position": int(pos.ticket),
+                "symbol": pos.symbol,
+                "volume": float(pos.volume),
+                "type": close_type,
+                "price": close_price,
+                "deviation": 30,
+                "magic": int(magic_number),
+                "comment": f"ALGO#{client_id}|CLOSE"[:31],
+                "type_time": mt5.ORDER_TIME_GTC,
+            }
+            res = mt5_service._send_with_auto_filling(req, sym_info)
+            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+                code = None if res is None else res.retcode
+                msg = str(mt5.last_error()) if res is None else res.comment
+                raise RuntimeError(f"Force close failed for #{pos.ticket} (retcode={code}): {msg}")
+
+            closed.append(
+                {
+                    "position_ticket": int(pos.ticket),
+                    "deal_ticket": int(res.deal),
+                    "symbol": pos.symbol,
+                    "lot": float(pos.volume),
+                    "close_price": float(res.price),
+                }
+            )
+        return closed
+
+    # ---------- Idempotent Closed-Deal Reconciliation ----------
+    def _reconcile_closed_deals(
+        self,
+        row: Dict[str, Any],
+        risk_model: Any,
+        dd_model: Any,
+        is_cent: bool,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Reconcile unseen MT5 closing deals (DEAL_ENTRY_OUT) matching client.magic_number.
+        Returns (changed, new_halt_status_if_any).
+        """
+        client_id = int(row["client_id"])
+        magic = int(row["magic_number"])
+        started_str = row.get("started_at")
+        try:
+            start_dt = datetime.fromisoformat(started_str.replace("Z", "+00:00")) - timedelta(days=1) if started_str else (datetime.now(timezone.utc) - timedelta(days=7))
+        except Exception:
+            start_dt = datetime.now(timezone.utc) - timedelta(days=7)
+        end_dt = datetime.now(timezone.utc) + timedelta(days=1)
+
+        deals = mt5.history_deals_get(start_dt, end_dt) or ()
+        client_deals = [d for d in deals if int(getattr(d, "magic", 0)) == magic]
+        if not client_deals:
+            return False, None
+
+        # Index entry deals by position_id to recover entry price, direction, opened_at
+        entry_by_pos: Dict[int, Any] = {}
+        out_deals: List[Any] = []
+        for d in sorted(client_deals, key=lambda x: (int(x.time), int(x.ticket))):
+            if int(d.entry) == mt5.DEAL_ENTRY_IN:
+                entry_by_pos[int(d.position_id)] = d
+            elif int(d.entry) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_OUT_BY):
+                out_deals.append(d)
+
+        if not out_deals:
+            return False, None
+
+        with get_connection() as conn:
+            seen_rows = conn.execute(
+                "SELECT deal_ticket FROM live_algo_trades WHERE client_id = ?", (client_id,)
+            ).fetchall()
+            seen_tickets = {int(r["deal_ticket"]) for r in seen_rows}
+
+        changed = False
+        halt_status: Optional[str] = None
+
+        for d in out_deals:
+            deal_ticket = int(d.ticket)
+            if deal_ticket in seen_tickets:
+                continue
+
+            raw_net = float(d.profit) + float(d.swap) + float(d.commission)
+            net_pnl = round(raw_net / 100.0, 2) if is_cent else round(raw_net, 2)
+            closed_dt = datetime.fromtimestamp(int(d.time), tz=timezone.utc)
+
+            entry_d = entry_by_pos.get(int(d.position_id))
+            if entry_d is not None:
+                direction = "BUY" if int(entry_d.type) == mt5.DEAL_TYPE_BUY else "SELL"
+                entry_price = float(entry_d.price)
+                opened_at = datetime.fromtimestamp(int(entry_d.time), tz=timezone.utc).isoformat()
+            else:
+                direction = "SELL" if int(d.type) == mt5.DEAL_TYPE_BUY else "BUY"
+                entry_price = float(d.price)
+                opened_at = closed_dt.isoformat()
+
+            pre_tier = risk_model.get_tier(risk_model.current_balance)["step_name"]
+            pre_risk = risk_model.get_tier(risk_model.current_balance)["risk"]
+
+            rm_res = risk_model.on_trade_closed(net_pnl)
+            dd_res = dd_model.on_trade_closed(is_win=(net_pnl > 0), pnl=net_pnl, dt=closed_dt)
+            bal_after = float(risk_model.current_balance)
+
+            with get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO live_algo_trades (
+                        deal_ticket, client_id, position_ticket, direction, lot,
+                        entry_price, exit_price, sl_price, tp_price, pnl,
+                        risk_tier, risk_amount, balance_after, opened_at, closed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        deal_ticket,
+                        client_id,
+                        int(d.position_id),
+                        direction,
+                        float(d.volume),
+                        entry_price,
+                        float(d.price),
+                        None,
+                        None,
+                        net_pnl,
+                        pre_tier,
+                        float(pre_risk),
+                        bal_after,
+                        opened_at,
+                        closed_dt.isoformat(),
+                    ),
+                )
+
+            seen_tickets.add(deal_ticket)
+            changed = True
+
+            self._log_event(
+                client_id,
+                "TRADE_CLOSED",
+                "success" if net_pnl > 0 else "warn",
+                f"Closed {direction} {d.volume} lot (deal #{deal_ticket}): PnL {'+' if net_pnl >= 0 else ''}${net_pnl:.2f} | Balance ${bal_after:.2f}",
+                {"deal_ticket": deal_ticket, "pnl": net_pnl, "balance_after": bal_after, "dd_reason": dd_res.get("reason")},
+            )
+
+            if rm_res.get("halted"):
+                halt_reason = rm_res.get("halt_reason")
+                if halt_reason == "PROFIT_TARGET_REACHED":
+                    halt_status = "TARGET_HALTED"
+                elif halt_reason == "TERMINAL_FLOOR_REACHED":
+                    halt_status = "FLOOR_HALTED"
+                self._log_event(
+                    client_id,
+                    "RISK_MODEL_HALTED",
+                    "success" if halt_status == "TARGET_HALTED" else "error",
+                    f"Risk Model halted ({halt_reason}) at balance ${bal_after:.2f}. Manual Rollover required.",
+                )
+
+        return changed, halt_status
+
+    # ---------- Single Engine Tick ----------
+    def tick_once(self) -> None:
+        now_ts = time.time()
+        dt_sec = max(0, min(15, int(round(now_ts - self._last_tick_ts))))
+        self._last_tick_ts = now_ts
+
+        with self._lock:
+            with get_connection() as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM live_algo_clients ORDER BY client_id ASC").fetchall()]
+            if not rows:
+                return
+
+            ok, _ = mt5_service.ensure_initialized()
+            if not ok:
+                return
+            term = mt5.terminal_info()
+            trade_allowed = bool(term and getattr(term, "trade_allowed", False))
+            _, is_cent = _get_live_balance_usd()
+
+            for row in rows:
+                try:
+                    self._process_client_tick(row, dt_sec, trade_allowed, is_cent)
+                except Exception as exc:
+                    logger.warning("LiveAlgoEngine tick error on client #%s: %s", row["client_id"], exc)
+
+    def _process_client_tick(self, row: Dict[str, Any], dt_sec: int, trade_allowed: bool, is_cent: bool) -> None:
+        client_id = int(row["client_id"])
+        status = str(row["status"])
+        magic = int(row["magic_number"])
+        cfg = _safe_json_loads(row["config_json"], {})
+        risk_state = _safe_json_loads(row["risk_state_json"], {})
+        dd_state = _safe_json_loads(row["dd_state_json"], {})
+
+        risk_model = self._load_risk_model(cfg, risk_state)
+        dd_model = self._load_dd_model(cfg, dd_state)
+        strategy = create_strategy(str(cfg.get("strategy_id") or "ema_trend_pullback_atr"), cfg.get("strategy_config") or {})
+        sizer = create_position_sizer(str(cfg.get("position_sizer_id") or "universal_position_sizer"), cfg.get("position_sizer_config") or {})
+
+        active_seconds = int(row.get("active_seconds") or 0)
+        if status in ("RUNNING", "DAILY_PAUSED"):
+            active_seconds += dt_sec
+
+        # 1. Reconcile closed deals (even when PAUSED/STOPPED so Option A natural SL/TP exits reconcile!)
+        _, halt_status = self._reconcile_closed_deals(row, risk_model, dd_model, is_cent)
+        if halt_status and status in ("RUNNING", "DAILY_PAUSED"):
+            status = halt_status
+
+        # 2. Fetch symbol spec + open positions for this magic_number
+        resolved_sym, sym_info, symbol_spec = self._get_symbol_spec(str(row["symbol"]))
+        open_pos, open_risk_usd, _ = self._get_open_positions_for_magic(magic, is_cent, symbol_spec)
+
+        # 3. Refresh Live Market & Strategy Brain
+        tf = str(row["timeframe"]).upper()
+        tf_const, _ = TIMEFRAME_MAP.get(tf, (mt5.TIMEFRAME_M5, 300))
+        rates = mt5.copy_rates_from_pos(resolved_sym, tf_const, 0, 120)
+        tick = mt5.symbol_info_tick(resolved_sym)
+
+        last_market = _safe_json_loads(row.get("last_market_json"), {})
+        last_sizing = _safe_json_loads(row.get("last_sizing_json"), None)
+        last_decision = _safe_json_loads(row.get("last_decision_json"), {})
+        last_bar_time = row.get("last_processed_bar_time")
+
+        sig: Optional[Dict[str, Any]] = None
+        if rates is not None and len(rates) >= 60 and tick is not None:
+            df = pd.DataFrame(rates)
+            df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+            bid = float(tick.bid)
+            ask = float(tick.ask)
+            sig = strategy.evaluate_latest(df, bid=bid, ask=ask)
+            ind = sig.get("indicators") or {}
+            atr_val = float(ind.get("atr") or 0.0)
+            sl_mult = float(strategy.cfg.get("atr_sl_multiplier", 1.5))
+            est_sl = atr_val * sl_mult
+            spread_now = max(0.0, ask - bid)
+            spread_pct = round((100.0 * spread_now / est_sl), 2) if est_sl > 0 else 0.0
+            last_market = {
+                "symbol": resolved_sym,
+                "timeframe": tf,
+                "candle_time": ind.get("candle_time") or "",
+                "ema_fast": ind.get("ema_fast"),
+                "ema_slow": ind.get("ema_slow"),
+                "atr": ind.get("atr"),
+                "trend": ind.get("trend"),
+                "bid": bid,
+                "ask": ask,
+                "spread": round(spread_now, int(sym_info.digits)),
+                "spread_pct_of_sl": spread_pct,
+                "signal": sig.get("signal"),
+                "reason": sig.get("reason"),
+                "updated_at": _now_iso(),
+            }
+
+        # 4. Auto-recover from DAILY_PAUSED once 03:00 AM BDT daily reset clears it
+        dd_chk = dd_model.can_trade()
+        if status == "DAILY_PAUSED" and dd_chk["allowed"]:
+            status = "RUNNING"
+            self._log_event(
+                client_id,
+                "DAILY_RESET_RESUMED",
+                "info",
+                f"Daily Safeguard reset ({dd_chk['trading_day']}) — Algo Client resumed RUNNING.",
+            )
+
+        # 5. Live Execution Pipeline (ONLY when RUNNING)
+        if status == "RUNNING":
+            if not dd_chk["allowed"]:
+                status = "DAILY_PAUSED"
+                last_decision = {"action": "DAILY_PAUSED", "reason": dd_chk["reason"], "time": _now_iso()}
+                self._log_event(client_id, "DAILY_SAFEGUARD_PAUSED", "warn", f"Daily Safeguard paused client: {dd_chk['reason']}")
+            else:
+                rm_chk = risk_model.get_next_risk(open_trades_count=len(open_pos), open_risk_amount=open_risk_usd)
+                if not rm_chk["allowed"]:
+                    if risk_model.halted:
+                        status = "TARGET_HALTED" if risk_model.halt_reason == "PROFIT_TARGET_REACHED" else "FLOOR_HALTED"
+                    last_decision = {"action": "RISK_BLOCKED", "reason": rm_chk["reason"], "time": _now_iso()}
+                elif sig is not None:
+                    candle_time = str((sig.get("indicators") or {}).get("candle_time") or "")
+                    if candle_time and candle_time != last_bar_time:
+                        # Strictly process each new closed candle ONCE (anti-duplicate guard)
+                        last_bar_time = candle_time
+                        if sig.get("signal") in ("BUY", "SELL"):
+                            if not trade_allowed:
+                                last_decision = {
+                                    "action": "TRADE_DISABLED",
+                                    "reason": "MT5 AutoTrading (Algo Trading) button is disabled in terminal",
+                                    "time": _now_iso(),
+                                }
+                                self._log_event(client_id, "MT5_AUTOTRADING_OFF", "error", last_decision["reason"])
+                            else:
+                                sizing = sizer.calculate(
+                                    target_risk=float(rm_chk["risk_amount"]),
+                                    entry_price=float(sig["entry_price"]),
+                                    sl_price=float(sig["sl_price"]),
+                                    symbol_spec=symbol_spec,
+                                )
+                                last_sizing = {**sizing, "time": _now_iso()}
+                                if not sizing["matched"]:
+                                    last_decision = {
+                                        "action": "SIZER_BLOCKED",
+                                        "reason": sizing["message"],
+                                        "alert_code": sizing["alert_code"],
+                                        "time": _now_iso(),
+                                    }
+                                    self._log_event(
+                                        client_id,
+                                        sizing["alert_code"],
+                                        "warn",
+                                        sizing["message"],
+                                        last_sizing,
+                                    )
+                                else:
+                                    try:
+                                        order_res = self._send_algo_order(
+                                            client_id=client_id,
+                                            magic_number=magic,
+                                            symbol=resolved_sym,
+                                            direction=sig["signal"],
+                                            lot=float(sizing["lot_size"]),
+                                            sl=float(sig["sl_price"]),
+                                            tp=float(sig["tp_price"]),
+                                            tier_label=str(rm_chk["tier"]),
+                                        )
+                                        last_decision = {
+                                            "action": f"EXECUTED_{sig['signal']}",
+                                            "reason": f"Order #{order_res['order_ticket']} | {order_res['lot']} lot @ {order_res['price']} | Risk ${sizing['actual_risk']:.2f}",
+                                            "order_ticket": order_res["order_ticket"],
+                                            "time": _now_iso(),
+                                        }
+                                        self._log_event(
+                                            client_id,
+                                            "ORDER_EXECUTED",
+                                            "success",
+                                            last_decision["reason"],
+                                            order_res,
+                                        )
+                                    except Exception as ord_exc:
+                                        last_decision = {
+                                            "action": "ORDER_ERROR",
+                                            "reason": str(ord_exc),
+                                            "time": _now_iso(),
+                                        }
+                                        self._log_event(client_id, "ORDER_ERROR", "error", str(ord_exc))
+                        else:
+                            last_decision = {
+                                "action": "HOLD",
+                                "reason": str(sig.get("reason") or "NO_PULLBACK_SETUP"),
+                                "candle_time": candle_time,
+                                "time": _now_iso(),
+                            }
+
+        # Persist state
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE live_algo_clients
+                SET status = ?, active_seconds = ?, risk_state_json = ?, dd_state_json = ?,
+                    last_processed_bar_time = ?, last_market_json = ?, last_sizing_json = ?,
+                    last_decision_json = ?, updated_at = ?
+                WHERE client_id = ?
+                """,
+                (
+                    status,
+                    active_seconds,
+                    json.dumps(risk_model.to_dict()),
+                    json.dumps(dd_model.to_dict()),
+                    last_bar_time,
+                    json.dumps(last_market),
+                    json.dumps(last_sizing) if last_sizing is not None else None,
+                    json.dumps(last_decision),
+                    _now_iso(),
+                    client_id,
+                ),
+            )
+
+    # ---------- Remote Command Handlers ----------
+    def execute_command(self, cmd: Dict[str, Any]) -> Tuple[bool, str]:
+        action = str(cmd.get("action") or "").upper()
+        client_id = int(cmd.get("client_id") or 0)
+        payload = cmd.get("payload") or {}
+
+        with self._lock:
+            if action == "CREATE_START":
+                return self._cmd_create_start(client_id, payload)
+            if action == "PAUSE":
+                return self._cmd_set_status(client_id, "PAUSED", "Algo Client paused (Option A: existing open trades continue to broker SL/TP).")
+            if action == "RESUME":
+                return self._cmd_resume(client_id)
+            if action == "STOP":
+                return self._cmd_set_status(client_id, "STOPPED", "Algo Client stopped (Option A: no new entries; open trades remain managed by broker SL/TP).")
+            if action == "FORCE_CLOSE_OPEN":
+                return self._cmd_force_close(client_id)
+            if action == "ROLLOVER":
+                return self._cmd_rollover(client_id, payload)
+            if action == "UPDATE_CONFIG":
+                return self._cmd_update_config(client_id, payload)
+            if action == "DELETE":
+                return self._cmd_delete(client_id)
+            return False, f"Unknown algo command action: {action}"
+
+    def _cmd_create_start(self, client_id: int, payload: Dict[str, Any]) -> Tuple[bool, str]:
+        if client_id <= 0:
+            return False, "Invalid client_id"
+        symbol_raw = str(payload.get("symbol") or "").strip()
+        timeframe = str(payload.get("timeframe") or "M5").strip().upper()
+        name = str(payload.get("name") or f"Algo #{client_id}").strip()
+        if timeframe not in TIMEFRAME_MAP:
+            return False, f"Unsupported timeframe '{timeframe}'"
+
+        resolved_sym, _, _ = self._get_symbol_spec(symbol_raw)
+        magic = MAGIC_BASE + client_id
+
+        # Hard Guard 1: Strict 1 Asset = 1 Active Algo Client
+        with get_connection() as conn:
+            conflict = conn.execute(
+                "SELECT client_id, name FROM live_algo_clients WHERE UPPER(symbol) = UPPER(?) AND status != 'STOPPED' AND client_id != ?",
+                (resolved_sym, client_id),
+            ).fetchone()
+            if conflict:
+                return False, f"Symbol {resolved_sym} already has an active Algo Client (#{conflict['client_id']} {conflict['name']})"
+
+            # Hard Guard 2: Total Capital Allocation <= Live MT5 Balance
+            other_rows = conn.execute(
+                "SELECT risk_state_json FROM live_algo_clients WHERE status != 'STOPPED' AND client_id != ?",
+                (client_id,),
+            ).fetchall()
+
+        rm_cfg = payload.get("risk_config") or {}
+        new_alloc = float(rm_cfg.get("allocated_capital", 2000.0))
+        existing_alloc = 0.0
+        for r in other_rows:
+            rs = _safe_json_loads(r["risk_state_json"], {})
+            existing_alloc += float((rs.get("config") or {}).get("allocated_capital", 0.0))
+
+        live_bal, _ = _get_live_balance_usd()
+        if live_bal is not None and (existing_alloc + new_alloc) > (live_bal + 0.01):
+            return (
+                False,
+                f"Total allocation (${existing_alloc + new_alloc:.2f}) exceeds Live MT5 Balance (${live_bal:.2f})",
+            )
+
+        risk_model = create_risk_model(str(payload.get("risk_model_id") or "four_step_dynamic_risk_model"), rm_cfg)
+        dd_model = create_daily_drawdown_model(str(payload.get("daily_drawdown_id") or "daily_trade_safeguard"), payload.get("daily_drawdown_config") or {})
+        # Validate strategy & sizer configs upfront
+        create_strategy(str(payload.get("strategy_id") or "ema_trend_pullback_atr"), payload.get("strategy_config") or {})
+        create_position_sizer(str(payload.get("position_sizer_id") or "universal_position_sizer"), payload.get("position_sizer_config") or {})
+
+        now = _now_iso()
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_algo_clients (
+                    client_id, name, symbol, timeframe, magic_number, status,
+                    started_at, active_seconds, config_json, risk_state_json, dd_state_json,
+                    last_processed_bar_time, last_market_json, last_sizing_json, last_decision_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'RUNNING', ?, 0, ?, ?, ?, NULL, '{}', NULL, ?, ?)
+                ON CONFLICT(client_id) DO UPDATE SET
+                    name=excluded.name, symbol=excluded.symbol, timeframe=excluded.timeframe,
+                    status='RUNNING', config_json=excluded.config_json,
+                    risk_state_json=excluded.risk_state_json, dd_state_json=excluded.dd_state_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    client_id,
+                    name,
+                    resolved_sym,
+                    timeframe,
+                    magic,
+                    now,
+                    json.dumps(payload),
+                    json.dumps(risk_model.to_dict()),
+                    json.dumps(dd_model.to_dict()),
+                    json.dumps({"action": "STARTED", "reason": "Algo Client created and started", "time": now}),
+                    now,
+                ),
+            )
+        self._log_event(
+            client_id,
+            "CLIENT_STARTED",
+            "success",
+            f"Started {name} on {resolved_sym} ({timeframe}) | Magic #{magic} | Allocated ${new_alloc:.2f}",
+        )
+        return True, f"Started Algo Client #{client_id} on {resolved_sym} (Magic {magic})"
+
+    def _cmd_set_status(self, client_id: int, new_status: str, msg: str) -> Tuple[bool, str]:
+        with get_connection() as conn:
+            row = conn.execute("SELECT client_id FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+            if not row:
+                return False, f"Algo Client #{client_id} not found on laptop"
+            conn.execute(
+                "UPDATE live_algo_clients SET status = ?, updated_at = ? WHERE client_id = ?",
+                (new_status, _now_iso(), client_id),
+            )
+        self._log_event(client_id, f"STATUS_{new_status}", "info", msg)
+        return True, msg
+
+    def _cmd_resume(self, client_id: int) -> Tuple[bool, str]:
+        with get_connection() as conn:
+            row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+            if not row:
+                return False, f"Algo Client #{client_id} not found on laptop"
+            r = dict(row)
+            # Re-verify 1-Asset uniqueness when resuming from STOPPED
+            conflict = conn.execute(
+                "SELECT client_id, name FROM live_algo_clients WHERE UPPER(symbol) = UPPER(?) AND status != 'STOPPED' AND client_id != ?",
+                (r["symbol"], client_id),
+            ).fetchone()
+            if conflict:
+                return False, f"Cannot resume: {r['symbol']} already active on Algo #{conflict['client_id']}"
+
+            rs = _safe_json_loads(r["risk_state_json"], {})
+            if rs.get("halted"):
+                return False, f"Client is halted ({rs.get('halt_reason')}). Use Manual Rollover instead."
+
+            conn.execute(
+                "UPDATE live_algo_clients SET status = 'RUNNING', updated_at = ? WHERE client_id = ?",
+                (_now_iso(), client_id),
+            )
+        self._log_event(client_id, "STATUS_RUNNING", "success", "Algo Client resumed RUNNING.")
+        return True, f"Resumed Algo Client #{client_id}"
+
+    def _cmd_force_close(self, client_id: int) -> Tuple[bool, str]:
+        with get_connection() as conn:
+            row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+            if not row:
+                return False, f"Algo Client #{client_id} not found on laptop"
+            r = dict(row)
+
+        closed = self._force_close_magic_positions(client_id, int(r["magic_number"]))
+        if not closed:
+            return True, f"No open MT5 positions found for Algo #{client_id} (Magic {r['magic_number']})"
+
+        self._log_event(
+            client_id,
+            "FORCE_CLOSE_OPEN",
+            "warn",
+            f"Force-closed {len(closed)} open position(s) for Magic #{r['magic_number']}",
+            {"closed": closed},
+        )
+        # Immediately reconcile deals after a brief broker settlement pause
+        time.sleep(0.6)
+        _, is_cent = _get_live_balance_usd()
+        cfg = _safe_json_loads(r["config_json"], {})
+        rm = self._load_risk_model(cfg, _safe_json_loads(r["risk_state_json"], {}))
+        dd = self._load_dd_model(cfg, _safe_json_loads(r["dd_state_json"], {}))
+        changed, halt_status = self._reconcile_closed_deals(r, rm, dd, is_cent)
+        if changed:
+            new_st = halt_status or r["status"]
+            with get_connection() as conn:
+                conn.execute(
+                    "UPDATE live_algo_clients SET status = ?, risk_state_json = ?, dd_state_json = ?, updated_at = ? WHERE client_id = ?",
+                    (new_st, json.dumps(rm.to_dict()), json.dumps(dd.to_dict()), _now_iso(), client_id),
+                )
+        return True, f"Force-closed {len(closed)} open trade(s) on MT5 for Algo #{client_id}"
+
+    def _cmd_rollover(self, client_id: int, payload: Dict[str, Any]) -> Tuple[bool, str]:
+        with get_connection() as conn:
+            row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+            if not row:
+                return False, f"Algo Client #{client_id} not found on laptop"
+            r = dict(row)
+
+        cfg = _safe_json_loads(r["config_json"], {})
+        rm = self._load_risk_model(cfg, _safe_json_loads(r["risk_state_json"], {}))
+        roll_res = rm.rollover()
+
+        new_cap = payload.get("new_allocated_capital")
+        if new_cap is not None and float(new_cap) > 0:
+            rm.allocated_capital = float(new_cap)
+            rm.cfg["allocated_capital"] = float(new_cap)
+            cfg.setdefault("risk_config", {})["allocated_capital"] = float(new_cap)
+
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE live_algo_clients
+                SET status = 'RUNNING', config_json = ?, risk_state_json = ?, updated_at = ?
+                WHERE client_id = ?
+                """,
+                (json.dumps(cfg), json.dumps(rm.to_dict()), _now_iso(), client_id),
+            )
+        msg = f"Manual Rollover complete -> Cycle #{roll_res['cycle']} | Balance ${rm.current_balance:.2f} | Locked Profit ${roll_res['locked_profit_total']:.2f}"
+        self._log_event(client_id, "MANUAL_ROLLOVER", "success", msg, roll_res)
+        return True, msg
+
+    def _cmd_update_config(self, client_id: int, payload: Dict[str, Any]) -> Tuple[bool, str]:
+        with get_connection() as conn:
+            row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+            if not row:
+                return False, f"Algo Client #{client_id} not found on laptop"
+            r = dict(row)
+
+        cfg = _safe_json_loads(r["config_json"], {})
+        for k in ("risk_config", "daily_drawdown_config", "strategy_config", "position_sizer_config"):
+            if k in payload and isinstance(payload[k], dict):
+                cfg[k] = payload[k]
+
+        # Rebuild models while preserving live realized_pnl / cycle / daily counters
+        old_rs = _safe_json_loads(r["risk_state_json"], {})
+        old_rs["config"] = create_risk_model(str(cfg.get("risk_model_id") or "four_step_dynamic_risk_model"), cfg.get("risk_config") or {}).cfg
+        new_rm = self._load_risk_model(cfg, old_rs)
+
+        old_dd = _safe_json_loads(r["dd_state_json"], {})
+        old_dd["config"] = create_daily_drawdown_model(str(cfg.get("daily_drawdown_id") or "daily_trade_safeguard"), cfg.get("daily_drawdown_config") or {}).cfg
+        new_dd = self._load_dd_model(cfg, old_dd)
+
+        # Validate strategy & sizer too
+        create_strategy(str(cfg.get("strategy_id") or "ema_trend_pullback_atr"), cfg.get("strategy_config") or {})
+        create_position_sizer(str(cfg.get("position_sizer_id") or "universal_position_sizer"), cfg.get("position_sizer_config") or {})
+
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE live_algo_clients
+                SET config_json = ?, risk_state_json = ?, dd_state_json = ?, updated_at = ?
+                WHERE client_id = ?
+                """,
+                (json.dumps(cfg), json.dumps(new_rm.to_dict()), json.dumps(new_dd.to_dict()), _now_iso(), client_id),
+            )
+        self._log_event(client_id, "CONFIG_UPDATED", "info", "Updated per-client Strategy / Risk / Daily Drawdown / Sizer configuration.")
+        return True, f"Updated config for Algo Client #{client_id}"
+
+    def _cmd_delete(self, client_id: int) -> Tuple[bool, str]:
+        with get_connection() as conn:
+            row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+            if not row:
+                return True, f"Algo Client #{client_id} already removed from laptop"
+            r = dict(row)
+
+        if str(r["status"]).upper() != "STOPPED":
+            return False, "Algo Client must be STOPPED before deletion"
+
+        ok, _ = mt5_service.ensure_initialized()
+        if ok:
+            _, is_cent = _get_live_balance_usd()
+            open_pos, _, _ = self._get_open_positions_for_magic(int(r["magic_number"]), is_cent)
+            if len(open_pos) > 0:
+                return False, f"Cannot delete: {len(open_pos)} open MT5 position(s) still active for Magic #{r['magic_number']}"
+
+        with get_connection() as conn:
+            conn.execute("DELETE FROM live_algo_events WHERE client_id = ?", (client_id,))
+            conn.execute("DELETE FROM live_algo_trades WHERE client_id = ?", (client_id,))
+            conn.execute("DELETE FROM live_algo_clients WHERE client_id = ?", (client_id,))
+        return True, f"Deleted Algo Client #{client_id}"
+
+    # ---------- Controlled DEMO-Only Verification Order Helper (Refuses REAL accounts!) ----------
+    def execute_demo_verification_order(self, client_id: int) -> Dict[str, Any]:
+        """
+        STRICTLY DEMO-ONLY helper for automated Step 14 end-to-end verification.
+        Aborts immediately if MT5 account trade_mode != ACCOUNT_TRADE_MODE_DEMO.
+        """
+        with self._lock:
+            ok, err = mt5_service.ensure_initialized()
+            if not ok:
+                raise RuntimeError(err)
+            acc = mt5.account_info()
+            if acc is None or int(getattr(acc, "trade_mode", -1)) != mt5.ACCOUNT_TRADE_MODE_DEMO:
+                raise PermissionError("ABORTED: execute_demo_verification_order is strictly restricted to DEMO accounts")
+
+            with get_connection() as conn:
+                row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+                if not row:
+                    raise ValueError(f"Algo Client #{client_id} not found")
+                r = dict(row)
+
+            resolved_sym, sym_info, spec = self._get_symbol_spec(str(r["symbol"]))
+            tick = mt5.symbol_info_tick(resolved_sym)
+            if tick is None:
+                raise RuntimeError(f"No live tick for {resolved_sym}")
+
+            entry = float(tick.ask)
+            # Safe wide SL/TP on BTCUSDm so position stays open long enough to observe live telemetry before Force Close
+            sl_dist = max(float(sym_info.point) * 20000, 250.0)
+            sl = round(entry - sl_dist, int(sym_info.digits))
+            tp = round(entry + sl_dist * 1.5, int(sym_info.digits))
+            lot = float(spec["volume_min"])
+
+            order_res = self._send_algo_order(
+                client_id=client_id,
+                magic_number=int(r["magic_number"]),
+                symbol=resolved_sym,
+                direction="BUY",
+                lot=lot,
+                sl=sl,
+                tp=tp,
+                tier_label="DemoCheck",
+            )
+            self._log_event(
+                client_id,
+                "DEMO_E2E_ORDER",
+                "success",
+                f"Demo E2E verification BUY {lot} {resolved_sym} @ {order_res['price']} (Order #{order_res['order_ticket']})",
+                order_res,
+            )
+            return order_res
+
+    # ---------- Telemetry Snapshot Builder (For Local API & Heartbeat Sync to trade.ponnostack.shop) ----------
+    def build_client_snapshot(self, client_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            with get_connection() as conn:
+                row = conn.execute("SELECT * FROM live_algo_clients WHERE client_id = ?", (client_id,)).fetchone()
+                if not row:
+                    return None
+                r = dict(row)
+                trades = [
+                    dict(t)
+                    for t in conn.execute(
+                        "SELECT * FROM live_algo_trades WHERE client_id = ? ORDER BY deal_ticket ASC",
+                        (client_id,),
+                    ).fetchall()
+                ]
+                events = [
+                    dict(e)
+                    for e in conn.execute(
+                        "SELECT id, event_type, severity, message, created_at FROM live_algo_events WHERE client_id = ? ORDER BY id DESC LIMIT 60",
+                        (client_id,),
+                    ).fetchall()
+                ]
+
+            cfg = _safe_json_loads(r["config_json"], {})
+            rm = self._load_risk_model(cfg, _safe_json_loads(r["risk_state_json"], {}))
+            dd = self._load_dd_model(cfg, _safe_json_loads(r["dd_state_json"], {}))
+            sizer_cfg = cfg.get("position_sizer_config") or {"risk_tolerance": 2.0}
+            tol = float(sizer_cfg.get("risk_tolerance", 2.0))
+
+            live_bal, is_cent = _get_live_balance_usd()
+            open_pos: List[Dict[str, Any]] = []
+            open_risk = 0.0
+            floating_pnl = 0.0
+            try:
+                ok, _ = mt5_service.ensure_initialized()
+                if ok:
+                    open_pos, open_risk, floating_pnl = self._get_open_positions_for_magic(int(r["magic_number"]), is_cent)
+            except Exception:
+                pass
+
+            allocated = float(rm.allocated_capital)
+            realized_total = round(float(rm.locked_profit_total) + float(rm.realized_pnl), 2)
+            valuation_equity = round(allocated + realized_total + floating_pnl, 2)
+            next_risk_info = rm.get_next_risk(open_trades_count=len(open_pos), open_risk_amount=open_risk)
+            dd_status = dd.can_trade()
+
+            total_trades = len(trades)
+            wins = sum(1 for t in trades if float(t["pnl"]) > 0)
+            losses = total_trades - wins
+            wr_pct = round((100.0 * wins / total_trades), 2) if total_trades > 0 else 0.0
+
+            # Build trade-by-trade equity curve
+            eq_curve: List[Dict[str, Any]] = [
+                {
+                    "trade_no": 0,
+                    "time": r.get("started_at") or r.get("updated_at"),
+                    "equity": round(allocated, 2),
+                    "pnl": 0.0,
+                    "outcome": "START",
+                    "direction": None,
+                    "tier": f"Base ({allocated:,.0f})",
+                    "risk": 0.0,
+                    "lot": 0.0,
+                }
+            ]
+            cum_pnl = 0.0
+            for idx, tr in enumerate(trades, start=1):
+                p = float(tr["pnl"])
+                cum_pnl = round(cum_pnl + p, 2)
+                eq_curve.append(
+                    {
+                        "trade_no": idx,
+                        "time": tr["closed_at"],
+                        "equity": round(allocated + cum_pnl, 2),
+                        "pnl": round(p, 2),
+                        "outcome": "WIN" if p > 0 else "LOSS",
+                        "direction": tr["direction"],
+                        "tier": tr.get("risk_tier") or "",
+                        "risk": float(tr.get("risk_amount") or 0.0),
+                        "lot": float(tr["lot"]),
+                    }
+                )
+
+            nxt_risk_val = float(next_risk_info.get("risk_amount", 0.0))
+            return {
+                "client_id": int(r["client_id"]),
+                "name": r["name"],
+                "symbol": r["symbol"],
+                "timeframe": r["timeframe"],
+                "magic_number": int(r["magic_number"]),
+                "status": r["status"],
+                "started_at": r["started_at"],
+                "active_seconds": int(r["active_seconds"] or 0),
+                "allocated_capital": round(allocated, 2),
+                "allocated_pct_of_main": round((100.0 * allocated / live_bal), 2) if live_bal and live_bal > 0 else None,
+                "live_balance_usd": live_bal,
+                "cycle_balance": round(float(rm.current_balance), 2),
+                "locked_profit_total": round(float(rm.locked_profit_total), 2),
+                "cycle_number": int(rm.cycle_number),
+                "realized_pnl": realized_total,
+                "floating_pnl": floating_pnl,
+                "valuation_equity": valuation_equity,
+                "net_pnl": round(realized_total + floating_pnl, 2),
+                "return_pct": round((100.0 * (realized_total + floating_pnl) / allocated), 2) if allocated > 0 else 0.0,
+                "current_tier": str(next_risk_info.get("tier") or rm.get_tier(rm.current_balance)["step_name"]),
+                "next_trade_risk": round(nxt_risk_val, 2),
+                "next_risk_band": [round(max(0.0, nxt_risk_val - tol), 2), round(nxt_risk_val, 2)],
+                "risk_tolerance": tol,
+                "risk_halted": bool(rm.halted),
+                "halt_reason": rm.halt_reason,
+                "open_trades_count": len(open_pos),
+                "open_risk_amount": open_risk,
+                "open_positions": open_pos,
+                "daily_safeguard": {
+                    **dd_status,
+                    "max_trades_daily": int(dd.cfg["max_trades_daily"]),
+                    "max_daily_losses": int(dd.cfg["max_daily_losses"]),
+                    "min_trades_for_win_rate": int(dd.cfg["min_trades_for_win_rate"]),
+                    "min_win_rate_pct": float(dd.cfg["min_win_rate_pct"]),
+                    "reset_hour_bdt": int(dd.cfg["reset_hour_bdt"]),
+                },
+                "stats": {
+                    "total_trades": total_trades,
+                    "wins": wins,
+                    "losses": losses,
+                    "win_rate_pct": wr_pct,
+                },
+                "market": _safe_json_loads(r.get("last_market_json"), {}),
+                "last_sizing": _safe_json_loads(r.get("last_sizing_json"), None),
+                "last_decision": _safe_json_loads(r.get("last_decision_json"), {}),
+                "equity_curve": eq_curve[-200:],
+                "trades": list(reversed(trades[-100:])),
+                "events": events,
+                "updated_at": r["updated_at"],
+            }
+
+    def list_client_snapshots(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            with get_connection() as conn:
+                ids = [int(r["client_id"]) for r in conn.execute("SELECT client_id FROM live_algo_clients ORDER BY client_id DESC").fetchall()]
+            out: List[Dict[str, Any]] = []
+            for cid in ids:
+                snap = self.build_client_snapshot(cid)
+                if snap is not None:
+                    out.append(snap)
+            return out
+
+
+live_algo_engine = LiveAlgoEngine()

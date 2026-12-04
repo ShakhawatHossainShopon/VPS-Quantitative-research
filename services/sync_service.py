@@ -13,6 +13,7 @@ from services.strategy_service import strategy_service
 from services.daily_drawdown_service import daily_drawdown_service
 from services.position_sizer_service import position_sizer_service
 from services.backtest_service import backtest_service
+from quant.engine.live_algo_engine import get_mt5_account_mode, live_algo_engine
 
 logger = get_logger("services.sync_service")
 
@@ -29,6 +30,7 @@ class SyncService:
         self._session = requests.Session()
 
     def start(self) -> None:
+        live_algo_engine.start()
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -37,6 +39,7 @@ class SyncService:
         logger.info("Background SyncService started (interval=%ss, target=%s)", settings.SYNC_INTERVAL, settings.API_BASE_URL)
 
     def stop(self) -> None:
+        live_algo_engine.stop()
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
@@ -140,6 +143,11 @@ class SyncService:
             payload["symbols"] = symbols
         if mt5_symbols_catalog is not None:
             payload["mt5_symbols"] = mt5_symbols_catalog
+        try:
+            payload["mt5_account_mode"] = get_mt5_account_mode()
+            payload["algo_clients_live"] = live_algo_engine.list_client_snapshots()
+        except Exception as exc:
+            logger.warning("Failed collecting live algo_clients telemetry: %s", exc)
         if self._tick_count == 1 or (self._tick_count % 10 == 0):
             try:
                 payload["risk_models"] = risk_model_service.list_models()
@@ -162,6 +170,7 @@ class SyncService:
         sync_error = None
         pending_commands: List[Dict[str, Any]] = []
         pending_backtest_jobs: List[Dict[str, Any]] = []
+        pending_algo_commands: List[Dict[str, Any]] = []
 
         if settings.API_BASE_URL and settings.VPS_API_KEY:
             try:
@@ -178,6 +187,7 @@ class SyncService:
                         resp_data = body.get("data") or {}
                         pending_commands = resp_data.get("pending_commands") or []
                         pending_backtest_jobs = resp_data.get("pending_backtest_jobs") or []
+                        pending_algo_commands = resp_data.get("pending_algo_commands") or []
                         remote_mode = resp_data.get("vps_mode")
                         if remote_mode:
                             norm_remote = settings.normalize_mode(remote_mode)
@@ -214,12 +224,42 @@ class SyncService:
         for job in pending_backtest_jobs:
             self._dispatch_backtest_job(job)
 
+        for algo_cmd in pending_algo_commands:
+            self._execute_algo_command(algo_cmd)
+
         return {
             "sync_ok": sync_ok,
             "sync_error": sync_error,
             "commands_executed": len(pending_commands),
             "backtest_jobs_dispatched": len(pending_backtest_jobs),
+            "algo_commands_executed": len(pending_algo_commands),
         }
+
+    def _execute_algo_command(self, cmd: Dict[str, Any]) -> None:
+        cmd_id = cmd.get("id")
+        ok = False
+        msg = ""
+        try:
+            ok, msg = live_algo_engine.execute_command(cmd)
+        except Exception as exc:
+            ok = False
+            msg = str(exc)
+            logger.exception("Algo command #%s (%s) failed: %s", cmd_id, cmd.get("action"), exc)
+
+        try:
+            self._session.post(
+                f"{settings.API_BASE_URL}/algo-clients/command-ack",
+                json={
+                    "command_id": cmd_id,
+                    "status": "DONE" if ok else "FAILED",
+                    "message": msg,
+                },
+                headers=self._headers(),
+                timeout=10,
+            )
+            logger.info("Acked algo command #%s (%s) -> %s", cmd_id, cmd.get("action"), "DONE" if ok else "FAILED")
+        except Exception as exc:
+            logger.warning("Failed acking algo command #%s: %s", cmd_id, exc)
 
     def _dispatch_backtest_job(self, job: Dict[str, Any]) -> None:
         job_id = job.get("id")
