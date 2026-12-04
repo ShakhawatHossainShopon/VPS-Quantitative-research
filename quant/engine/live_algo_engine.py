@@ -94,6 +94,8 @@ class LiveAlgoEngine:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_tick_ts = time.time()
+        self._mt5_was_disconnected = False
+        self._was_sleep_gap = False
         self._init_tables()
 
     # ---------- Local SQLite Schema inside C:\mt5-vps\data\vps.db ----------
@@ -161,6 +163,26 @@ class LiveAlgoEngine:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_live_algo_events_client ON live_algo_events(client_id, id)"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_algo_missed_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_id INTEGER NOT NULL,
+                    candle_time TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    signal_price REAL,
+                    sl_price REAL,
+                    tp_price REAL,
+                    cause_code TEXT NOT NULL,
+                    reason_detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(client_id, candle_time)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_algo_missed_client ON live_algo_missed_trades(client_id, id)"
+            )
             # Safe idempotent migration for Step 14.1 rich live supervision cache column
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(live_algo_clients)").fetchall()}
             if "last_supervision_json" not in cols:
@@ -226,6 +248,151 @@ class LiveAlgoEngine:
                 """,
                 (int(client_id), int(client_id)),
             )
+
+    # ---------- Step 15: Missed Trades Audit & Read-Only Gap Scanner (ZERO Trading Logic Changes) ----------
+    def _record_missed_trade(
+        self,
+        client_id: int,
+        candle_time: str,
+        direction: str,
+        signal_price: Optional[float],
+        sl_price: Optional[float],
+        tp_price: Optional[float],
+        cause_code: str,
+        reason_detail: str,
+    ) -> bool:
+        """
+        Idempotently record a missed BUY/SELL signal (UNIQUE(client_id, candle_time)).
+        Auto-prunes to latest 200 rows per client. Returns True if a new row was inserted.
+        """
+        ct = str(candle_time or "").strip()
+        d_up = str(direction or "").strip().upper()
+        if not ct or d_up not in ("BUY", "SELL"):
+            return False
+        now = _now_iso()
+        with get_connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO live_algo_missed_trades (
+                    client_id, candle_time, direction, signal_price, sl_price, tp_price,
+                    cause_code, reason_detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(client_id),
+                    ct,
+                    d_up,
+                    round(float(signal_price), 5) if signal_price is not None else None,
+                    round(float(sl_price), 5) if sl_price is not None else None,
+                    round(float(tp_price), 5) if tp_price is not None else None,
+                    str(cause_code).strip().upper(),
+                    str(reason_detail or "")[:400],
+                    now,
+                ),
+            )
+            inserted = cur.rowcount > 0
+            if inserted:
+                conn.execute(
+                    """
+                    DELETE FROM live_algo_missed_trades
+                    WHERE client_id = ? AND id NOT IN (
+                        SELECT id FROM live_algo_missed_trades WHERE client_id = ? ORDER BY id DESC LIMIT 200
+                    )
+                    """,
+                    (int(client_id), int(client_id)),
+                )
+        return inserted
+
+    def _scan_skipped_bars_readonly(
+        self,
+        client_id: int,
+        df: pd.DataFrame,
+        last_bar_time: Optional[str],
+        current_closed_time: str,
+        strategy: Any,
+        cause_code: str,
+        reason_detail: str,
+    ) -> int:
+        """
+        Read-only Offline / Gap-Recovery Missed-Signal Scanner.
+        Evaluates closed candles strictly between `last_bar_time` and `current_closed_time`
+        using the untouched strategy and logs any missed BUY/SELL setups.
+        NEVER opens any trade!
+        """
+        if not last_bar_time or not current_closed_time or df is None or len(df) < 60:
+            return 0
+        try:
+            last_dt = pd.to_datetime(last_bar_time, utc=True)
+            curr_dt = pd.to_datetime(current_closed_time, utc=True)
+        except Exception:
+            return 0
+        if pd.isna(last_dt) or pd.isna(curr_dt) or curr_dt <= last_dt:
+            return 0
+
+        min_bars = max(int(strategy.cfg.get("slow_ema", 50)), int(strategy.cfg.get("atr_period", 14))) + 5
+        times = df["time"]
+        # Closed bars live in indices 0 .. len(df)-2; strictly skipped bars are last_dt < t < curr_dt
+        skipped_indices = [
+            idx
+            for idx in range(min_bars - 2, len(df) - 2)
+            if last_dt < times.iloc[idx] < curr_dt
+        ]
+        if not skipped_indices:
+            return 0
+
+        recorded = 0
+        for idx in skipped_indices:
+            # Slice so sub_df.iloc[-2] is EXACTLY df.iloc[idx] (the skipped closed candle)
+            sub_df = df.iloc[: idx + 2]
+            if len(sub_df) < min_bars:
+                continue
+            bar_close = float(df.iloc[idx]["close"])
+            try:
+                hist_sig = strategy.evaluate_latest(sub_df, bid=bar_close, ask=bar_close)
+            except Exception:
+                continue
+            if hist_sig.get("signal") in ("BUY", "SELL"):
+                bar_time_str = str((hist_sig.get("indicators") or {}).get("candle_time") or df.iloc[idx]["time"])
+                if self._record_missed_trade(
+                    client_id=client_id,
+                    candle_time=bar_time_str,
+                    direction=str(hist_sig["signal"]),
+                    signal_price=hist_sig.get("entry_price"),
+                    sl_price=hist_sig.get("sl_price"),
+                    tp_price=hist_sig.get("tp_price"),
+                    cause_code=cause_code,
+                    reason_detail=reason_detail,
+                ):
+                    recorded += 1
+        return recorded
+
+    def _infer_spread_blocked_signal(
+        self,
+        sig: Dict[str, Any],
+        strategy: Any,
+        bid: float,
+        ask: float,
+        digits: int,
+    ) -> Optional[Tuple[str, float, float, float]]:
+        """Read-only helper to extract (direction, signal_price, sl_price, tp_price) when strategy skipped due to SPREAD_TOO_HIGH."""
+        reason = str(sig.get("reason") or "")
+        if not reason.startswith("SPREAD_TOO_HIGH"):
+            return None
+        ind = sig.get("indicators") or {}
+        trend = str(ind.get("trend") or "").upper()
+        if trend not in ("BULLISH", "BEARISH"):
+            return None
+        direction = "BUY" if trend == "BULLISH" else "SELL"
+        entry = float(ask) if direction == "BUY" else float(bid)
+        atr_val = float(ind.get("atr") or 0.0)
+        sl_mult = float(strategy.cfg.get("atr_sl_multiplier", 1.5))
+        rr = float(strategy.cfg.get("rr_ratio", 1.5))
+        sl_dist = atr_val * sl_mult
+        if sl_dist <= 0:
+            return (direction, round(entry, digits), None, None)
+        sl = entry - sl_dist if direction == "BUY" else entry + sl_dist
+        tp = entry + sl_dist * rr if direction == "BUY" else entry - sl_dist * rr
+        return (direction, round(entry, digits), round(sl, digits), round(tp, digits))
 
     # ---------- Model Restoration Helpers ----------
     def _load_risk_model(self, config: Dict[str, Any], risk_state: Dict[str, Any]) -> Any:
@@ -571,8 +738,15 @@ class LiveAlgoEngine:
     # ---------- Single Engine Tick ----------
     def tick_once(self) -> None:
         now_ts = time.time()
-        dt_sec = max(0, min(15, int(round(now_ts - self._last_tick_ts))))
+        raw_dt = now_ts - self._last_tick_ts
         self._last_tick_ts = now_ts
+        # Never count sleep / offline wall-clock jumps as active running time
+        if raw_dt > 20.0:
+            dt_sec = 0
+            self._was_sleep_gap = True
+        else:
+            dt_sec = max(0, min(15, int(round(raw_dt))))
+            self._was_sleep_gap = False
 
         with self._lock:
             with get_connection() as conn:
@@ -581,17 +755,21 @@ class LiveAlgoEngine:
                 return
 
             ok, _ = mt5_service.ensure_initialized()
-            if not ok:
+            term = mt5.terminal_info() if ok else None
+            mt5_connected = bool(ok and term and getattr(term, "connected", True) and mt5.account_info() is not None)
+            if not mt5_connected:
+                self._mt5_was_disconnected = True
                 return
-            term = mt5.terminal_info()
             trade_allowed = bool(term and getattr(term, "trade_allowed", False))
             _, is_cent = _get_live_balance_usd()
 
             for row in rows:
                 try:
-                    self._process_client_tick(row, dt_sec, trade_allowed, is_cent)
+                    self._process_client_tick(row, dt_sec, trade_allowed, is_cent, mt5_connected=mt5_connected)
                 except Exception as exc:
                     logger.warning("LiveAlgoEngine tick error on client #%s: %s", row["client_id"], exc)
+            self._mt5_was_disconnected = False
+            self._was_sleep_gap = False
 
     def _build_risk_overview(
         self,
@@ -699,7 +877,14 @@ class LiveAlgoEngine:
             "dd_tiers": dd_tiers_out,
         }
 
-    def _process_client_tick(self, row: Dict[str, Any], dt_sec: int, trade_allowed: bool, is_cent: bool) -> None:
+    def _process_client_tick(
+        self,
+        row: Dict[str, Any],
+        dt_sec: int,
+        trade_allowed: bool,
+        is_cent: bool,
+        mt5_connected: bool = True,
+    ) -> None:
         client_id = int(row["client_id"])
         status = str(row["status"])
         magic = int(row["magic_number"])
@@ -712,8 +897,9 @@ class LiveAlgoEngine:
         strategy = create_strategy(str(cfg.get("strategy_id") or "ema_trend_pullback_atr"), cfg.get("strategy_config") or {})
         sizer = create_position_sizer(str(cfg.get("position_sizer_id") or "universal_position_sizer"), cfg.get("position_sizer_config") or {})
 
+        # Step 15: Accurate active_seconds freeze — increment ONLY while RUNNING and MT5 is connected
         active_seconds = int(row.get("active_seconds") or 0)
-        if status in ("RUNNING", "DAILY_PAUSED"):
+        if status == "RUNNING" and mt5_connected and dt_sec > 0:
             active_seconds += dt_sec
 
         # 1. Reconcile closed deals (even when PAUSED/STOPPED so Option A natural SL/TP exits reconcile!)
@@ -728,7 +914,7 @@ class LiveAlgoEngine:
         # 3. Refresh Live Market, Strategy Supervision & 90-bar Price Chart (non-STOPPED clients)
         tf = str(row["timeframe"]).upper()
         tf_const, tf_sec = TIMEFRAME_MAP.get(tf, (mt5.TIMEFRAME_M5, 300))
-        rates = mt5.copy_rates_from_pos(resolved_sym, tf_const, 0, 140) if status != "STOPPED" else None
+        rates = mt5.copy_rates_from_pos(resolved_sym, tf_const, 0, 240) if status != "STOPPED" else None
         tick = mt5.symbol_info_tick(resolved_sym) if status != "STOPPED" else None
 
         last_market = _safe_json_loads(row.get("last_market_json"), {})
@@ -740,6 +926,18 @@ class LiveAlgoEngine:
         sig: Optional[Dict[str, Any]] = None
         strat_sup: Optional[Dict[str, Any]] = None
         price_chart: Optional[Dict[str, Any]] = None
+        bid = 0.0
+        ask = 0.0
+        digits = int(getattr(sym_info, "digits", 2) or 2)
+
+        # Detect elapsed gap since this client's last persisted tick (for Offline / Sleep recovery scanner)
+        row_gap_sec = 0.0
+        try:
+            if row.get("updated_at"):
+                prev_upd = datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00"))
+                row_gap_sec = max(0.0, (datetime.now(timezone.utc) - prev_upd).total_seconds())
+        except Exception:
+            row_gap_sec = 0.0
 
         if rates is not None and len(rates) >= 60 and tick is not None:
             df = pd.DataFrame(rates)
@@ -786,6 +984,39 @@ class LiveAlgoEngine:
                 sup_raw["timeframe_seconds"] = tf_sec
                 strat_sup = sup_raw
 
+            # Step 15: Read-Only Offline / Gap-Recovery Missed-Signal Scanner (NEVER opens stale trades!)
+            current_closed_time = str(ind.get("candle_time") or "")
+            if last_bar_time and current_closed_time and current_closed_time != last_bar_time:
+                if status == "PAUSED":
+                    gap_cause = "CLIENT_PAUSED"
+                    gap_detail = "Client was PAUSED while closed candle elapsed — signal skipped (no stale trade opened)"
+                elif self._was_sleep_gap or row_gap_sec > max(float(tf_sec) * 1.5, 45.0):
+                    gap_cause = "VPS_OFFLINE_OR_SLEEP"
+                    gap_mins = max(1, int(round(row_gap_sec / 60.0)))
+                    gap_detail = f"VPS was offline/sleeping (~{gap_mins}m gap) while candle closed — signal skipped (no stale trade opened)"
+                elif self._mt5_was_disconnected or not trade_allowed:
+                    gap_cause = "MT5_DISCONNECTED"
+                    gap_detail = "MT5 was disconnected or AutoTrading disabled while candle closed — signal skipped"
+                else:
+                    gap_cause = "VPS_OFFLINE_OR_SLEEP"
+                    gap_detail = "Missed closed candle across process restart/offline window — signal skipped (no stale trade opened)"
+                missed_gap_count = self._scan_skipped_bars_readonly(
+                    client_id=client_id,
+                    df=df,
+                    last_bar_time=last_bar_time,
+                    current_closed_time=current_closed_time,
+                    strategy=strategy,
+                    cause_code=gap_cause,
+                    reason_detail=gap_detail,
+                )
+                if missed_gap_count > 0:
+                    self._log_event(
+                        client_id,
+                        f"MISSED_GAP_{gap_cause}",
+                        "warn",
+                        f"Audit recorded {missed_gap_count} missed historical signal(s) during {gap_cause} gap (read-only; no stale trade opened).",
+                    )
+
         # 4. Auto-recover from DAILY_PAUSED once 03:00 AM BDT daily reset clears it
         dd_chk = dd_model.can_trade()
         if status == "DAILY_PAUSED" and dd_chk["allowed"]:
@@ -797,20 +1028,45 @@ class LiveAlgoEngine:
                 f"Daily Safeguard reset ({dd_chk['trading_day']}) — Algo Client resumed RUNNING.",
             )
 
-        # 5. Live Execution Pipeline (ONLY when RUNNING)
+        # 5. Live Execution Pipeline (ONLY when RUNNING) + Step 15 Read-Only Live Skip Recorder
+        candle_time_now = str((sig.get("indicators") or {}).get("candle_time") or "") if sig is not None else ""
+        is_new_closed_bar = bool(candle_time_now and candle_time_now != last_bar_time)
+
         if status == "RUNNING":
             if not dd_chk["allowed"]:
                 status = "DAILY_PAUSED"
                 last_decision = {"action": "DAILY_PAUSED", "reason": dd_chk["reason"], "time": _now_iso()}
                 self._log_event(client_id, "DAILY_SAFEGUARD_PAUSED", "warn", f"Daily Safeguard paused client: {dd_chk['reason']}")
+                if is_new_closed_bar and sig is not None:
+                    last_bar_time = candle_time_now
+                    if sig.get("signal") in ("BUY", "SELL"):
+                        self._record_missed_trade(
+                            client_id, candle_time_now, sig["signal"],
+                            sig.get("entry_price"), sig.get("sl_price"), sig.get("tp_price"),
+                            "DAILY_SAFEGUARD_PAUSED", str(dd_chk["reason"]),
+                        )
             else:
                 rm_chk = risk_model.get_next_risk(open_trades_count=len(open_pos), open_risk_amount=open_risk_usd)
                 if not rm_chk["allowed"]:
                     if risk_model.halted:
                         status = "TARGET_HALTED" if risk_model.halt_reason == "PROFIT_TARGET_REACHED" else "FLOOR_HALTED"
                     last_decision = {"action": "RISK_BLOCKED", "reason": rm_chk["reason"], "time": _now_iso()}
+                    if is_new_closed_bar and sig is not None:
+                        last_bar_time = candle_time_now
+                        if sig.get("signal") in ("BUY", "SELL"):
+                            rm_reason = str(rm_chk.get("reason") or "")
+                            rm_cause = (
+                                "MAX_OPEN_TRADES_REACHED"
+                                if "MAX_OPEN" in rm_reason.upper()
+                                else "RISK_HALTED"
+                            )
+                            self._record_missed_trade(
+                                client_id, candle_time_now, sig["signal"],
+                                sig.get("entry_price"), sig.get("sl_price"), sig.get("tp_price"),
+                                rm_cause, rm_reason,
+                            )
                 elif sig is not None:
-                    candle_time = str((sig.get("indicators") or {}).get("candle_time") or "")
+                    candle_time = candle_time_now
                     if candle_time and candle_time != last_bar_time:
                         # Strictly process each new closed candle ONCE (anti-duplicate guard)
                         last_bar_time = candle_time
@@ -822,6 +1078,11 @@ class LiveAlgoEngine:
                                     "time": _now_iso(),
                                 }
                                 self._log_event(client_id, "MT5_AUTOTRADING_OFF", "error", last_decision["reason"])
+                                self._record_missed_trade(
+                                    client_id, candle_time, sig["signal"],
+                                    sig.get("entry_price"), sig.get("sl_price"), sig.get("tp_price"),
+                                    "MT5_DISCONNECTED", last_decision["reason"],
+                                )
                             else:
                                 sizing = sizer.calculate(
                                     target_risk=float(rm_chk["risk_amount"]),
@@ -843,6 +1104,11 @@ class LiveAlgoEngine:
                                         "warn",
                                         sizing["message"],
                                         last_sizing,
+                                    )
+                                    self._record_missed_trade(
+                                        client_id, candle_time, sig["signal"],
+                                        sig.get("entry_price"), sig.get("sl_price"), sig.get("tp_price"),
+                                        "RISK_RANGE_NOT_MATCHED", str(sizing["message"]),
                                     )
                                 else:
                                     try:
@@ -876,13 +1142,50 @@ class LiveAlgoEngine:
                                             "time": _now_iso(),
                                         }
                                         self._log_event(client_id, "ORDER_ERROR", "error", str(ord_exc))
+                                        self._record_missed_trade(
+                                            client_id, candle_time, sig["signal"],
+                                            sig.get("entry_price"), sig.get("sl_price"), sig.get("tp_price"),
+                                            "MT5_DISCONNECTED", f"MT5 order execution error: {ord_exc}",
+                                        )
                         else:
+                            # Record raw setup skipped by strategy's untouched SPREAD_TOO_HIGH filter
+                            sp_blocked = self._infer_spread_blocked_signal(sig, strategy, bid, ask, digits)
+                            if sp_blocked is not None:
+                                sp_dir, sp_px, sp_sl, sp_tp = sp_blocked
+                                self._record_missed_trade(
+                                    client_id, candle_time, sp_dir, sp_px, sp_sl, sp_tp,
+                                    "SPREAD_TOO_HIGH", str(sig.get("reason") or "SPREAD_TOO_HIGH"),
+                                )
                             last_decision = {
                                 "action": "HOLD",
                                 "reason": str(sig.get("reason") or "NO_PULLBACK_SETUP"),
                                 "candle_time": candle_time,
                                 "time": _now_iso(),
                             }
+        elif status != "STOPPED" and is_new_closed_bar and sig is not None:
+            # Non-running active states (PAUSED / DAILY_PAUSED / TARGET_HALTED / FLOOR_HALTED):
+            # Advance processed bar marker and log any missed signal read-only so Resume never fires stale bars.
+            last_bar_time = candle_time_now
+            if sig.get("signal") in ("BUY", "SELL"):
+                if status == "PAUSED":
+                    st_cause, st_detail = "CLIENT_PAUSED", "Client is PAUSED (Option A) — signal skipped"
+                elif status == "DAILY_PAUSED":
+                    st_cause, st_detail = "DAILY_SAFEGUARD_PAUSED", str(dd_chk.get("reason") or "Daily Safeguard paused")
+                else:
+                    st_cause, st_detail = "RISK_HALTED", str(risk_model.halt_reason or status)
+                self._record_missed_trade(
+                    client_id, candle_time_now, sig["signal"],
+                    sig.get("entry_price"), sig.get("sl_price"), sig.get("tp_price"),
+                    st_cause, st_detail,
+                )
+            else:
+                sp_blocked = self._infer_spread_blocked_signal(sig, strategy, bid, ask, digits)
+                if sp_blocked is not None:
+                    sp_dir, sp_px, sp_sl, sp_tp = sp_blocked
+                    self._record_missed_trade(
+                        client_id, candle_time_now, sp_dir, sp_px, sp_sl, sp_tp,
+                        "SPREAD_TOO_HIGH", str(sig.get("reason") or "SPREAD_TOO_HIGH"),
+                    )
 
         # 6. Build Real-Time Readiness Gates (YES/NO every tick using live ATR SL & UniversalPositionSizer!)
         rm_live_chk = risk_model.get_next_risk(open_trades_count=len(open_pos), open_risk_amount=open_risk_usd)
@@ -1299,6 +1602,7 @@ class LiveAlgoEngine:
                 return False, f"Cannot delete: {len(open_pos)} open MT5 position(s) still active for Magic #{r['magic_number']}"
 
         with get_connection() as conn:
+            conn.execute("DELETE FROM live_algo_missed_trades WHERE client_id = ?", (client_id,))
             conn.execute("DELETE FROM live_algo_events WHERE client_id = ?", (client_id,))
             conn.execute("DELETE FROM live_algo_trades WHERE client_id = ?", (client_id,))
             conn.execute("DELETE FROM live_algo_clients WHERE client_id = ?", (client_id,))
@@ -1377,6 +1681,36 @@ class LiveAlgoEngine:
                         (client_id,),
                     ).fetchall()
                 ]
+                missed_rows = [
+                    dict(m)
+                    for m in conn.execute(
+                        """
+                        SELECT id, candle_time, direction, signal_price, sl_price, tp_price,
+                               cause_code, reason_detail, created_at
+                        FROM live_algo_missed_trades
+                        WHERE client_id = ?
+                        ORDER BY id DESC
+                        LIMIT 50
+                        """,
+                        (client_id,),
+                    ).fetchall()
+                ]
+                missed_counts = conn.execute(
+                    """
+                    SELECT cause_code, COUNT(*) AS cnt
+                    FROM live_algo_missed_trades
+                    WHERE client_id = ?
+                    GROUP BY cause_code
+                    """,
+                    (client_id,),
+                ).fetchall()
+                missed_by_cause: Dict[str, int] = {}
+                missed_total = 0
+                for mc in missed_counts:
+                    c_code = str(mc["cause_code"])
+                    c_cnt = int(mc["cnt"])
+                    missed_by_cause[c_code] = c_cnt
+                    missed_total += c_cnt
 
             cfg = _safe_json_loads(r["config_json"], {})
             rm = self._load_risk_model(cfg, _safe_json_loads(r["risk_state_json"], {}))
@@ -1533,6 +1867,11 @@ class LiveAlgoEngine:
                 "equity_curve": eq_curve[-200:],
                 "trades": list(reversed(trades[-100:])),
                 "events": events,
+                "missed_trades_summary": {
+                    "total": missed_total,
+                    "by_cause": missed_by_cause,
+                },
+                "missed_trades": missed_rows,
                 "updated_at": r["updated_at"],
             }
 
