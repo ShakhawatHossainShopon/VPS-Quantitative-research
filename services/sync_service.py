@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import requests
 from core.config import settings
+from core.log_buffer import backend_log_buffer
 from core.logger import get_logger
 from models import vps_model
 from services.mt5_service import mt5_service
@@ -148,6 +149,10 @@ class SyncService:
             payload["algo_clients_live"] = live_algo_engine.list_client_snapshots()
         except Exception as exc:
             logger.warning("Failed collecting live algo_clients telemetry: %s", exc)
+        try:
+            payload["backend_logs"] = backend_log_buffer.get_sync_payload(limit=120)
+        except Exception as exc:
+            logger.warning("Failed collecting backend_logs telemetry: %s", exc)
         if self._tick_count == 1 or (self._tick_count % 10 == 0):
             try:
                 payload["risk_models"] = risk_model_service.list_models()

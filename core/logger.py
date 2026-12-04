@@ -1,11 +1,13 @@
 import logging
 from logging.handlers import RotatingFileHandler
 from core.config import settings
+from core.log_buffer import attach_log_buffer
 
 
 def get_logger(name: str = "mt5-vps") -> logging.Logger:
     logger = logging.getLogger(name)
     if logger.handlers:
+        attach_log_buffer(logger)
         return logger
 
     settings.LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -27,5 +29,6 @@ def get_logger(name: str = "mt5-vps") -> logging.Logger:
 
     logger.addHandler(file_handler)
     logger.addHandler(stream_handler)
+    attach_log_buffer(logger)
     logger.propagate = False
     return logger
