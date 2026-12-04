@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Strategy Development &amp; Full-Stack Integration Manual — Quant Algo VPS</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'Hind Siliguri', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    html { scroll-behavior: smooth; }
+    pre { tab-size: 4; }
+    .nav-pill.active {
+      background: #EEF2FF;
+      color: #4338CA;
+      border-color: #C7D2FE;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased selection:bg-indigo-100 selection:text-indigo-900">
+
+  <!-- Toast Notification -->
+  <div id="copy-toast" class="fixed bottom-5 right-5 z-50 hidden items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white shadow-lg">
+    <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+    <span id="copy-toast-text">কপি করা হয়েছে!</span>
+  </div>
+
+  <!-- Top Sticky Header -->
+  <header class="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200/90">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center font-mono font-extrabold text-sm shadow-sm shrink-0">Q4</div>
+        <div>
+          <h1 class="text-base sm:text-lg font-extrabold tracking-tight text-slate-900">Strategy Research &rarr; Production Full-Stack Manual</h1>
+          <p class="text-xs text-slate-500 font-mono">VPS-Quantitative-research + Quant_Algo_Client (trade.ponnostack.shop)</p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <a href="#roadmap" class="nav-pill px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold">ফাইল ম্যাপ</a>
+        <a href="#step-1" class="nav-pill px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold">Step 1: Research</a>
+        <a href="#step-2" class="nav-pill px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold">Step 2: Python Module</a>
+        <a href="#step-3" class="nav-pill px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold">Step 3: Backend &amp; UI</a>
+        <a href="#prompts" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-sm">২টি Master Prompt</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-8">
+
+    <!-- Locked Platform Rules Summary Banner -->
+    <section class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-4 border-b border-slate-100">
+        <div>
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-[11px] font-mono font-bold text-indigo-700 uppercase">4-Pillar Quantitative Architecture</span>
+          <h2 class="text-lg sm:text-xl font-extrabold text-slate-900 mt-1.5">নতুন স্ট্র্যাটেজি তৈরি, টেস্ট এবং ফুল অ্যাপ্লিকেশনে যুক্ত করার সম্পূর্ণ গাইড</h2>
+          <p class="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
+            তোমার প্ল্যাটফর্মের বাকি ৩টি পিলার (<strong>Risk Model</strong>, <strong>Universal Position Sizer</strong>, <strong>Daily Trade Safeguard</strong>) ইতিমধ্যে লকড এবং স্বয়ংক্রিয়। নতুন স্ট্র্যাটেজি যোগ করতে তোমাকে নিচের <strong>৩টি ধাপ</strong> অনুসরণ করতে হবে।
+          </p>
+        </div>
+        <div class="grid grid-cols-3 gap-2 shrink-0 text-center">
+          <div class="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+            <div class="text-[10px] font-bold uppercase text-slate-400">Default Capital</div>
+            <div class="text-sm font-extrabold font-mono text-slate-900">$200</div>
+          </div>
+          <div class="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2">
+            <div class="text-[10px] font-bold uppercase text-emerald-700">Profit Target</div>
+            <div class="text-sm font-extrabold font-mono text-emerald-700">$400</div>
+          </div>
+          <div class="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2">
+            <div class="text-[10px] font-bold uppercase text-amber-700">Terminal Floor</div>
+            <div class="text-sm font-extrabold font-mono text-amber-700">$0</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-4 gap-3 pt-4 text-xs">
+        <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3">
+          <div class="font-bold text-slate-900">১. Zero-Repaint নিয়ম</div>
+          <p class="text-slate-600 mt-1">সিগন্যাল সবসময় সর্বশেষ <strong>Closed Candle (<code>df.iloc[-2]</code>)</strong>-এ হিসাব হবে। কখনো রানিং ক্যান্ডেল (<code>iloc[-1]</code>) দিয়ে এন্ট্রি নেওয়া যাবে না।</p>
+        </div>
+        <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3">
+          <div class="font-bold text-slate-900">২. 4-Step Risk ($200/$400/$0)</div>
+          <p class="text-slate-600 mt-1">Profit ও Drawdown দুই দিকেই <code>$20 &rarr; $15 &rarr; $10 &rarr; $5</code> রিস্ক (টানা ১৬ লসে $0 ফ্লোর প্রটেকশন)। স্ট্র্যাটেজি নিজে লট হিসাব করবে না।</p>
+        </div>
+        <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3">
+          <div class="font-bold text-slate-900">৩. Universal Position Sizer</div>
+          <p class="text-slate-600 mt-1">ইঞ্জিন অটোমেটিক স্ট্র্যাটেজির <code>sl_price</code> নিয়ে <code>[Target - $2, Target]</code> ব্যান্ডের সর্বোচ্চ বৈধ লট বের করবে।</p>
+        </div>
+        <div class="rounded-xl bg-slate-50/90 border border-slate-200/80 p-3">
+          <div class="font-bold text-slate-900">৪. Auto-Discovery সিস্টেম</div>
+          <p class="text-slate-600 mt-1"><code>quant/strategies/</code> ফোল্ডারে সঠিক ফরম্যাটে <code>.py</code> ফাইল রাখলেই ব্যাকএন্ড ও ডাটাবেস নিজে থেকেই চিনে নেয়!</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Full File Roadmap -->
+    <section id="roadmap" class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6 space-y-4">
+      <div>
+        <span class="text-[11px] font-mono font-bold uppercase tracking-wider text-indigo-600">Complete File Map</span>
+        <h2 class="text-lg font-extrabold text-slate-900 mt-0.5">কোন কোন ফাইলে কাজ করবে এবং কী কী ফাইল তৈরি করবে</h2>
+        <p class="text-xs text-slate-500 mt-0.5">Desktop Research PC (<code>C:\Users\Administrator\Documents\</code>) এবং Laptop VPS (<code>C:\mt5-vps\</code>)-এর সম্পূর্ণ ফাইল ম্যাপ:</p>
+      </div>
+
+      <div class="overflow-x-auto rounded-xl border border-slate-200">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr class="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+              <th class="py-2.5 px-3 font-bold">ধাপ</th>
+              <th class="py-2.5 px-3 font-bold">Repository</th>
+              <th class="py-2.5 px-3 font-bold">ফাইলের পাথ (File Path)</th>
+              <th class="py-2.5 px-3 font-bold">কাজের ধরন</th>
+              <th class="py-2.5 px-3 font-bold">কেন কাজ করবে</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr>
+              <td class="py-2.5 px-3 font-mono font-bold text-indigo-700">Step 1</td>
+              <td class="py-2.5 px-3 font-mono">VPS-Quantitative-research</td>
+              <td class="py-2.5 px-3 font-mono text-slate-900">open_quant_lab.bat &amp; quant/lab_env.py</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">ব্যবহার করবে</span></td>
+              <td class="py-2.5 px-3 text-slate-600">ডাবল-ক্লিক করে JupyterLab ওপেন ও লাইভ MT5 কানেক্ট করতে।</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-mono font-bold text-indigo-700">Step 1</td>
+              <td class="py-2.5 px-3 font-mono">VPS-Quantitative-research</td>
+              <td class="py-2.5 px-3 font-mono text-slate-900">quant/strategy_development/&lt;strategy_id&gt;/01_&lt;strategy_id&gt;.ipynb</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-bold">নতুন তৈরি করবে</span></td>
+              <td class="py-2.5 px-3 text-slate-600">লাইভ MT5 ক্যান্ডেল এনে ইন্ডিকেটর, এন্ট্রি, SL/TP ও ৪-পিলার ব্যাকটেস্ট রিসার্চ করতে।</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-mono font-bold text-indigo-700">Step 2</td>
+              <td class="py-2.5 px-3 font-mono">VPS-Quantitative-research</td>
+              <td class="py-2.5 px-3 font-mono text-slate-900">quant/strategies/&lt;strategy_id&gt;.py</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 font-bold">নতুন তৈরি করবে</span></td>
+              <td class="py-2.5 px-3 text-slate-600">রিসার্চ সফল হলে নোটবুকের লজিককে প্রোডাকশন Python ক্লাসে রূপান্তর করতে।</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-mono font-bold text-indigo-700">Step 3 (Auto)</td>
+              <td class="py-2.5 px-3 font-mono">VPS-Quantitative-research</td>
+              <td class="py-2.5 px-3 font-mono text-slate-500">quant/strategies/__init__.py<br/>services/strategy_service.py<br/>services/sync_service.py</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">১০০% অটোমেটিক</span></td>
+              <td class="py-2.5 px-3 text-slate-600">হাত দিতে হবে না! নতুন <code>.py</code> ফাইল অটো-ডিসকভার হয়ে API ও ওয়েব ডাটাবেসে সিঙ্ক হয়ে যাবে।</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-mono font-bold text-indigo-700">Step 3 (Engine)</td>
+              <td class="py-2.5 px-3 font-mono">VPS-Quantitative-research</td>
+              <td class="py-2.5 px-3 font-mono text-slate-900">quant/engine/backtest_engine.py<br/>quant/engine/live_algo_engine.py</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">শুধু Warmup চেক (ঐচ্ছিক)</span></td>
+              <td class="py-2.5 px-3 text-slate-600">ইঞ্জিন ইতিমধ্যে <code>create_strategy(strategy_id, cfg)</code> ও <code>evaluate_latest()</code> অটো কল করে! শুধু তোমার স্ট্র্যাটেজির যদি ৫০ ক্যান্ডেলের বেশি warmup লাগে (যেমন EMA 200), তবে <code>min_warmup</code> লাইন আপডেট করবে।</td>
+            </tr>
+            <tr>
+              <td class="py-2.5 px-3 font-mono font-bold text-indigo-700">Step 3 (UI)</td>
+              <td class="py-2.5 px-3 font-mono">Quant_Algo_Client</td>
+              <td class="py-2.5 px-3 font-mono text-slate-900">public/pages/backtest.php + public/assets/backtest.js<br/>public/pages/algo-clients.php + public/assets/algo_clients.js<br/>public/assets/app.js</td>
+              <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">এডিট (নতুন প্যারামিটার হলে)</span></td>
+              <td class="py-2.5 px-3 text-slate-600"><code>/strategies</code> পেজে কার্ড অটোমেটিক চলে আসবে! তবে Wizard-এর Step 4 ফর্মে নতুন প্যারামিটার (যেমন <code>rsi_period</code>, <code>bb_std</code>) ইনপুট দিতে চাইলে ফর্মটাকে একবার ডায়নামিক (<code>config_schema.fields</code> ভিত্তিক) করে নেবে।</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 1 ==================== -->
+    <section id="step-1" class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6 space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-4 border-b border-slate-100">
+        <div>
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-md bg-indigo-600 text-white text-[11px] font-mono font-bold">STEP 1 OF 3</span>
+          <h2 class="text-lg sm:text-xl font-extrabold text-slate-900 mt-1.5">Jupyter Notebook-এ স্ট্র্যাটেজি রিসার্চ ও লাইভ MT5 টেস্ট</h2>
+          <p class="text-xs sm:text-sm text-slate-600 mt-0.5">প্রোডাকশন কোডে হাত দেওয়ার আগে Desktop PC-তে আসল MetaTrader 5 ডেটা ও স্প্রেড দিয়ে আইডিয়া প্রমাণ করো।</p>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+        <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+          <div class="font-mono font-bold text-indigo-600">১.১ ল্যাব চালু করো</div>
+          <p class="text-slate-700 mt-1 leading-relaxed">
+            Desktop PC-তে আগে <strong>MetaTrader 5</strong> টার্মিনাল খুলে লগইন থাকা অবস্থায় রেপো রুটে থাকা <code>open_quant_lab.bat</code> ফাইলে ডাবল-ক্লিক করো। ব্রাউজারে JupyterLab খুলে যাবে।
+          </p>
+        </div>
+        <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+          <div class="font-mono font-bold text-indigo-600">১.২ ফোল্ডার ও নোটবুক তৈরি</div>
+          <p class="text-slate-700 mt-1 leading-relaxed">
+            <code>quant/strategy_development/</code> এর ভেতরে স্ট্র্যাটেজির নামে ফোল্ডার বানাও:<br/>
+            <code class="text-[11px] font-mono text-slate-900">quant/strategy_development/rsi_bollinger_reversion/01_rsi_bollinger_reversion.ipynb</code>
+          </p>
+        </div>
+        <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+          <div class="font-mono font-bold text-indigo-600">১.৩ Kernel সিলেক্ট করো</div>
+          <p class="text-slate-700 mt-1 leading-relaxed">
+            নোটবুকের উপরের ডান কোণায় কার্নেল হিসেবে অবশ্যই <strong><code>Quant Research Lab (Python 3.13)</code></strong> (`quant-lab`) সিলেক্ট করবে।
+          </p>
+        </div>
+      </div>
+
+      <!-- Notebook Cell 1 -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-slate-800">Notebook Cell 1 — Repo Path, Live MT5 Connection &amp; Historical Candle Fetch</span>
+          <button type="button" data-copy-target="code-nb-cell1" class="copy-btn px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700">Copy Cell 1</button>
+        </div>
+        <pre id="code-nb-cell1" class="rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono overflow-x-auto leading-relaxed">import sys, pathlib
+from datetime import datetime, timezone, timedelta
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+
+# 1. Auto-locate repo root so `quant.*` imports work from any subfolder
+ROOT = next(p for p in [pathlib.Path.cwd(), *pathlib.Path.cwd().parents] if (p / "quant").is_dir())
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from quant.lab_env import setup_quant_lab, connect_mt5, get_symbol_spec, get_ohlcv, get_ohlcv_range, get_tick
+
+setup_quant_lab("RSI + Bollinger Mean Reversion Research")
+mt5, account = connect_mt5()
+
+SYMBOL = "BTCUSDm"   # অথবা EURUSDm / XAUUSDm (auto-resolves m/c suffix)
+TIMEFRAME = "M5"
+
+spec = get_symbol_spec(SYMBOL)
+end_utc = datetime.now(timezone.utc)
+start_utc = end_utc - timedelta(days=30)   # ৩০ দিনের আসল MT5 ক্যান্ডেল
+
+raw_df = get_ohlcv_range(spec["symbol"], TIMEFRAME, start_utc, end_utc)
+raw_df["spread_price"] = raw_df["spread"].astype(float) * spec["point"]
+print(f"Loaded {len(raw_df):,} bars for {spec['symbol']} ({TIMEFRAME}) | Tick size={spec['tick_size']} | Tick val={spec['tick_value']}")
+raw_df.tail(5)</pre>
+      </div>
+
+      <!-- Notebook Cell 2 -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-slate-800">Notebook Cell 2 — Indicator + Zero-Repaint (<code>iloc[-2]</code>) Signal &amp; 4-Pillar Simulation</span>
+          <button type="button" data-copy-target="code-nb-cell2" class="copy-btn px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700">Copy Cell 2</button>
+        </div>
+        <pre id="code-nb-cell2" class="rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono overflow-x-auto leading-relaxed">from quant.risk_management_model.four_step_dynamic_risk_model import FourStepDynamicRiskModel
+from quant.position_sizing.universal_position_sizer import UniversalPositionSizer
+from quant.daily_drawdown.daily_trade_safeguard import DailyTradeSafeguard
+
+# তোমার নতুন স্ট্র্যাটেজির ইন্ডিকেটর ফাংশন এখানে টেস্ট করো
+def compute_research_indicators(df: pd.DataFrame, rsi_period: int = 14, atr_period: int = 14) -&gt; pd.DataFrame:
+    d = df.copy().reset_index(drop=True)
+    delta = d["close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1.0 / rsi_period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1.0 / rsi_period, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    d["rsi"] = 100.0 - (100.0 / (1.0 + rs))
+
+    prev_c = d["close"].shift(1)
+    tr = pd.concat([d["high"] - d["low"], (d["high"] - prev_c).abs(), (d["low"] - prev_c).abs()], axis=1).max(axis=1)
+    d["atr"] = tr.ewm(alpha=1.0 / atr_period, adjust=False).mean()
+    return d
+
+# ৪-পিলার (Capital $200, Target $400, Floor $0) দিয়ে রিসার্চ সিমুলেশন
+df = compute_research_indicators(raw_df)
+risk_model = FourStepDynamicRiskModel()           # Default: $200 Capital / $400 Target / $0 Floor
+sizer = UniversalPositionSizer({"risk_tolerance": 2.0})
+safeguard = DailyTradeSafeguard()                 # 03:00 AM BDT reset, 6 trades, 4 losses, 40% WR
+
+print("Initial Risk Config:", risk_model.allocated_capital, "-&gt; Target:", risk_model.profit_target, "| Floor:", risk_model.terminal_floor)</pre>
+      </div>
+
+      <div class="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-900 leading-relaxed">
+        <strong>রিসার্চ পাস করার শর্ত (Promotion Checklist):</strong> অন্তত ২টি আলাদা সময়কালে (যেমন প্রথম ১৫ দিন In-Sample টিউনিং এবং পরের ১৫ দিন Out-of-Sample ভেরিফিকেশন) প্রফিট ফ্যাক্টর &gt; 1.25, রিয়েল স্প্রেড বাদ দিয়ে পজিটিভ এক্সপেক্টেন্সি এবং <code>RISK_RANGE_NOT_MATCHED</code> কম থাকলে তবেই Step 2-তে প্রোডাকশন মডিউল বানাবে।
+      </div>
+    </section>
+
+    <!-- ==================== STEP 2 ==================== -->
+    <section id="step-2" class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6 space-y-5">
+      <div class="pb-4 border-b border-slate-100">
+        <span class="inline-flex items-center px-2.5 py-0.5 rounded-md bg-indigo-600 text-white text-[11px] font-mono font-bold">STEP 2 OF 3</span>
+        <h2 class="text-lg sm:text-xl font-extrabold text-slate-900 mt-1.5">Python-এ প্রোডাকশন স্ট্র্যাটেজি ইমপ্লিমেন্টেশন (<code>quant/strategies/&lt;strategy_id&gt;.py</code>)</h2>
+        <p class="text-xs sm:text-sm text-slate-600 mt-0.5">
+          <code>quant/strategies/__init__.py</code> অটো-ডিসকভারির জন্য প্রতিটি স্ট্র্যাটেজি ফাইলে নিচের <strong>৬টি জিনিস</strong> থাকা বাধ্যতামূলক:
+          <code>MODEL_ID</code>, <code>DISPLAY_NAME</code>, <code>DESCRIPTION</code>, <code>DEFAULT_CONFIG</code>, <code>CONFIG_SCHEMA</code>, এবং <code>MODEL_CLASS</code>।
+        </p>
+      </div>
+
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-slate-800">Complete Production Template — <code>quant/strategies/my_new_strategy.py</code> (হুবহু ইঞ্জিন-কম্প্যাটিবল)</span>
+          <button type="button" data-copy-target="code-prod-template" class="copy-btn px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700">Copy Full Template</button>
+        </div>
+        <pre id="code-prod-template" class="rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono overflow-x-auto leading-relaxed max-h-[520px]">"""
+Production Strategy Module Template
+Location: quant/strategies/&lt;strategy_id&gt;.py
+"""
+from __future__ import annotations
+import copy
+from typing import Any, Dict, Optional
+import pandas as pd
+
+MODEL_ID = "my_new_strategy"                     # ইউনিক snake_case নাম (ফাইলের নামের সমান রাখবে)
+DISPLAY_NAME = "My New Quant Strategy"           # ড্যাশবোর্ডে যে নাম দেখাবে
+DESCRIPTION = "Closed-candle strategy with ATR Stop-Loss, configurable R:R, and live spread guard."
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "period": 20,
+    "atr_period": 14,
+    "atr_sl_multiplier": 1.5,
+    "rr_ratio": 1.5,
+    "max_spread_to_sl_pct": 0.15,
+}
+
+CONFIG_SCHEMA: Dict[str, Any] = {
+    "fields": [
+        {"key": "period", "label": "Signal Period", "type": "integer", "step": 1, "min": 2, "default": 20},
+        {"key": "atr_period", "label": "ATR Period", "type": "integer", "step": 1, "min": 2, "default": 14},
+        {"key": "atr_sl_multiplier", "label": "ATR SL Multiplier", "type": "number", "step": 0.1, "min": 0.1, "default": 1.5},
+        {"key": "rr_ratio", "label": "Risk-to-Reward (1:X)", "type": "number", "step": 0.1, "min": 0.1, "default": 1.5},
+        {"key": "max_spread_to_sl_pct", "label": "Max Spread / SL Ratio", "type": "number", "step": 0.01, "min": 0.01, "max": 1.0, "default": 0.15},
+    ]
+}
+
+
+def build_config(overrides: Optional[Dict[str, Any]] = None) -&gt; Dict[str, Any]:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if overrides:
+        for k in ("period", "atr_period"):
+            if k in overrides and overrides[k] is not None:
+                cfg[k] = int(overrides[k])
+        for k in ("atr_sl_multiplier", "rr_ratio", "max_spread_to_sl_pct"):
+            if k in overrides and overrides[k] is not None:
+                cfg[k] = float(overrides[k])
+    if cfg["rr_ratio"] &lt;= 0 or cfg["atr_sl_multiplier"] &lt;= 0:
+        raise ValueError("rr_ratio and atr_sl_multiplier must be &gt; 0")
+    return cfg
+
+
+class MyNewQuantStrategy:
+    MODEL_ID = MODEL_ID
+    DISPLAY_NAME = DISPLAY_NAME
+    DESCRIPTION = DESCRIPTION
+    model_id = MODEL_ID
+    display_name = DISPLAY_NAME
+    description = DESCRIPTION
+
+    def __init__(self, config: Optional[Dict[str, Any]] = None) -&gt; None:
+        self.cfg: Dict[str, Any] = build_config(config)
+
+    @property
+    def min_warmup_bars(self) -&gt; int:
+        return max(int(self.cfg["period"]), int(self.cfg["atr_period"])) + 5
+
+    def compute_indicators(self, raw_df: pd.DataFrame) -&gt; pd.DataFrame:
+        d = raw_df.copy().reset_index(drop=True)
+        p = int(self.cfg["period"])
+        atr_p = int(self.cfg["atr_period"])
+        d["mid_line"] = d["close"].ewm(span=p, adjust=False).mean()
+        prev_c = d["close"].shift(1)
+        tr = pd.concat([d["high"] - d["low"], (d["high"] - prev_c).abs(), (d["low"] - prev_c).abs()], axis=1).max(axis=1)
+        d["atr"] = tr.ewm(alpha=1.0 / atr_p, adjust=False).mean()
+        return d
+
+    def evaluate_latest(self, raw_df: pd.DataFrame, bid: float, ask: float) -&gt; Dict[str, Any]:
+        """Backtest Engine ও Live Algo Engine উভয়েই এই মেথড কল করে। অবশ্যই iloc[-2] ব্যবহার করবে!"""
+        if raw_df is None or len(raw_df) &lt; self.min_warmup_bars:
+            return {"signal": "HOLD", "reason": "INSUFFICIENT_CANDLES"}
+
+        d = self.compute_indicators(raw_df)
+        bar = d.iloc[-2]  # STRICTLY LAST CLOSED CANDLE (ZERO REPAINT)
+        spread = max(0.0, float(ask) - float(bid))
+        atr = float(bar["atr"])
+        mid = float(bar["mid_line"])
+        cl, op = float(bar["close"]), float(bar["open"])
+
+        # --- তোমার এন্ট্রি লজিক ---
+        signal, reason = "HOLD", "NO_SETUP"
+        if cl &gt; mid and cl &gt; op:
+            signal, reason = "BUY", "BULLISH_CLOSE_ABOVE_MID"
+        elif cl &lt; mid and cl &lt; op:
+            signal, reason = "SELL", "BEARISH_CLOSE_BELOW_MID"
+
+        indicators = {
+            "candle_time": str(bar["time"]) if "time" in bar.index else "",
+            "mid_line": round(mid, 4),
+            "atr": round(atr, 4),
+            "trend": "BULLISH" if cl &gt;= mid else "BEARISH",
+            "spread": round(spread, 5),
+        }
+        if signal == "HOLD":
+            return {"signal": "HOLD", "reason": reason, "indicators": indicators}
+
+        sl_dist = atr * float(self.cfg["atr_sl_multiplier"])
+        max_sp = float(self.cfg["max_spread_to_sl_pct"])
+        if sl_dist &lt;= 0 or (spread / sl_dist) &gt; max_sp:
+            pct = (spread / sl_dist) * 100.0 if sl_dist &gt; 0 else 999.9
+            return {"signal": "HOLD", "reason": f"SPREAD_TOO_HIGH ({pct:.1f}% &gt; {max_sp*100:.0f}%)", "indicators": indicators}
+
+        entry = float(ask) if signal == "BUY" else float(bid)
+        rr = float(self.cfg["rr_ratio"])
+        sl = entry - sl_dist if signal == "BUY" else entry + sl_dist
+        tp = entry + (sl_dist * rr) if signal == "BUY" else entry - (sl_dist * rr)
+
+        return {
+            "signal": signal,                 # "BUY" | "SELL" | "HOLD"
+            "entry_price": round(entry, 5),
+            "sl_price": round(sl, 5),
+            "tp_price": round(tp, 5),
+            "sl_dist": round(sl_dist, 5),
+            "rr_ratio": rr,
+            "spread_pct_of_sl": round(100.0 * spread / sl_dist, 2),
+            "reason": reason,
+            "indicators": indicators,
+        }
+
+    def get_live_supervision(
+        self,
+        raw_df: pd.DataFrame,
+        bid: float,
+        ask: float,
+        digits: int = 2,
+        timeframe_seconds: int = 300,
+        max_bars: int = 90,
+    ) -&gt; Dict[str, Any]:
+        """Live Supervision পেজের Live Chart ট্যাব ও Strategy Gate ট্যাব এই রিটার্ন JSON দিয়ে চলে।"""
+        live_bid, live_ask = round(float(bid), digits), round(float(ask), digits)
+        spread = max(0.0, float(ask) - float(bid))
+        max_sp = float(self.cfg["max_spread_to_sl_pct"])
+
+        if raw_df is None or len(raw_df) &lt; self.min_warmup_bars:
+            return {
+                "headline": f"Warming up ({0 if raw_df is None else len(raw_df)}/{self.min_warmup_bars} bars)",
+                "state_label": "INSUFFICIENT_DATA",
+                "waiting_for": "Collecting closed MT5 candles",
+                "live_sl_dist": 0.0,
+                "spread_check": {"passed": False, "label": "NO", "spread": round(spread, digits), "sl_dist": 0.0, "spread_pct_of_sl": 0.0, "max_pct": round(max_sp * 100, 2), "detail": "Warming up"},
+                "strategy_checks": [{"label": "Warmup", "passed": False, "status": "WAIT", "detail": "Loading bars"}],
+                "price_chart": {"times": [], "close": [], "live_bid": live_bid, "live_ask": live_ask, "digits": digits, "timeframe_seconds": timeframe_seconds, "overlays": []},
+            }
+
+        d = self.compute_indicators(raw_df)
+        bar = d.iloc[-2]
+        atr = float(bar["atr"])
+        mid = float(bar["mid_line"])
+        sl_dist = max(0.0, atr * float(self.cfg["atr_sl_multiplier"]))
+        sp_pct = round(100.0 * spread / sl_dist, 2) if sl_dist &gt; 0 else 999.9
+        sp_ok = sl_dist &gt; 0 and (spread / sl_dist) &lt;= max_sp
+        trend = "BULLISH" if float(bar["close"]) &gt;= mid else "BEARISH"
+
+        tail = d.tail(max(10, int(max_bars))).copy()
+        times_list = [int(ts.timestamp()) if isinstance(ts, pd.Timestamp) else int(ts) for ts in tail["time"]]
+        closes = [round(float(v), digits) for v in tail["close"].tolist()]
+        if closes:
+            closes[-1] = live_bid
+        mid_vals = [round(float(v), digits) for v in tail["mid_line"].tolist()]
+
+        return {
+            "headline": f"Watching {trend} Setup around Mid Line ({mid:,.{digits}f})",
+            "state_label": "WATCHING",
+            "waiting_for": "Next closed candle confirmation",
+            "trend": trend,
+            "atr": round(atr, digits),
+            "live_sl_dist": round(sl_dist, digits),
+            "candle_time": str(bar["time"]) if "time" in bar.index else "",
+            "spread_check": {
+                "passed": sp_ok,
+                "label": "YES" if sp_ok else "NO",
+                "spread": round(spread, digits),
+                "sl_dist": round(sl_dist, digits),
+                "spread_pct_of_sl": sp_pct,
+                "max_pct": round(max_sp * 100, 2),
+                "detail": f"{sp_pct:.1f}% of SL &lt;= {max_sp*100:.0f}%",
+            },
+            "strategy_checks": [
+                {"label": "Trend Bias", "passed": True, "status": "YES", "detail": trend},
+                {"label": f"Spread &lt;= {max_sp*100:.0f}% SL", "passed": sp_ok, "status": "YES" if sp_ok else "NO", "detail": f"{sp_pct:.1f}% of SL"},
+            ],
+            "price_chart": {
+                "times": times_list,
+                "close": closes,
+                "live_bid": live_bid,
+                "live_ask": live_ask,
+                "digits": digits,
+                "timeframe_seconds": int(timeframe_seconds),
+                "overlays": [
+                    {"key": "mid_line", "label": f"EMA {self.cfg['period']}", "color": "#2563EB", "values": mid_vals},
+                ],
+            },
+        }
+
+    def to_dict(self) -&gt; Dict[str, Any]:
+        return {"model_id": self.model_id, "config": copy.deepcopy(self.cfg)}
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -&gt; "MyNewQuantStrategy":
+        return cls(config=data.get("config"))
+
+
+MODEL_CLASS = MyNewQuantStrategy</pre>
+      </div>
+
+      <!-- Quick Local Verification Command -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-slate-800">লোকাল অটো-ডিসকভারি ভেরিফিকেশন কমান্ড (PowerShell)</span>
+          <button type="button" data-copy-target="code-verify-py" class="copy-btn px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700">Copy Command</button>
+        </div>
+        <pre id="code-verify-py" class="rounded-xl bg-slate-900 text-slate-100 p-3.5 text-xs font-mono overflow-x-auto">cd C:\Users\Administrator\Documents\VPS-Quantitative-research
+python -c "from quant.strategies import list_strategies, create_strategy; print([s['model_id'] for s in list_strategies()])"</pre>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 3 ==================== -->
+    <section id="step-3" class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6 space-y-5">
+      <div class="pb-4 border-b border-slate-100">
+        <span class="inline-flex items-center px-2.5 py-0.5 rounded-md bg-indigo-600 text-white text-[11px] font-mono font-bold">STEP 3 OF 3</span>
+        <h2 class="text-lg sm:text-xl font-extrabold text-slate-900 mt-1.5">ব্যাকএন্ড API সিঙ্ক, ফ্রন্টএন্ড কানেকশন এবং লাইভ রান করার রোডম্যাপ</h2>
+        <p class="text-xs sm:text-sm text-slate-600 mt-0.5">ব্যাকএন্ড থেকে ক্লাউড PHP API হয়ে ফ্রন্টএন্ডে স্ট্র্যাটেজি কীভাবে পৌঁছায় এবং চালাতে হয়:</p>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+        <div class="rounded-xl bg-emerald-50/70 border border-emerald-200 p-4 space-y-2">
+          <div class="font-extrabold text-emerald-900 text-sm">যা যা ১০০% অটোমেটিক (নতুন API বানানোর দরকার নেই!)</div>
+          <ul class="list-disc pl-4 space-y-1.5 text-emerald-950 leading-relaxed">
+            <li><strong>Python Auto-Registry:</strong> <code>quant/strategies/__init__.py</code> ফাইলটি ফোল্ডার স্ক্যান করে তোমার নতুন স্ট্র্যাটেজি রেজিস্টার করে নেয়।</li>
+            <li><strong>4-File MVC &amp; Cloud Sync:</strong> <code>services/strategy_service.py</code> এবং <code>services/sync_service.py</code> প্রতি সিঙ্কে <code>https://trade.ponnostack.shop/api/vps/sync</code>-এ স্ট্র্যাটেজির ব্লুপ্রিন্ট পাঠায় এবং PHP <code>Database.php</code>-র <code>strategies</code> টেবিলে সেভ করে।</li>
+            <li><strong>REST API রেডি:</strong> ফ্রন্টএন্ডের <code>GET /api/strategies</code> (<code>StrategyController.php</code>) সাথে সাথে নতুন স্ট্র্যাটেজির <code>default_config</code> ও <code>config_schema</code> রিটার্ন করে।</li>
+            <li><strong>Backtest ও Live Engine রেডি:</strong> <code>backtest_engine.py</code> (লাইন ১৯৩ ও ৪০৫) এবং <code>live_algo_engine.py</code> (লাইন ৮৯৭, ৯৪৮, ৯৭২) ইতিমধ্যে <code>create_strategy(strategy_id, cfg)</code>, <code>evaluate_latest()</code> এবং <code>get_live_supervision()</code> জেনেরিকভাবে কল করে!</li>
+            <li><strong>Strategies পেজ রেডি:</strong> <code>public/assets/app.js</code>-এর <code>buildGenericBlueprintCardHtml()</code> নতুন স্ট্র্যাটেজির কার্ড ও বাটন অটোমেটিক রেন্ডার করে।</li>
+          </ul>
+        </div>
+
+        <div class="rounded-xl bg-indigo-50/70 border border-indigo-200 p-4 space-y-2">
+          <div class="font-extrabold text-indigo-900 text-sm">ফ্রন্টএন্ডে কখন হাত দিতে হবে? (গুরুত্বপূর্ণ)</div>
+          <p class="text-indigo-950 leading-relaxed">
+            বর্তমানে <strong>Backtest Wizard (Step 4)</strong> এবং <strong>Create Algo Client Wizard (Step 4)</strong>-এর ইনপুট বক্সগুলো প্রথম স্ট্র্যাটেজির ৬টি ফিল্ড (<code>fast_ema</code>, <code>slow_ema</code>, <code>atr_period</code>, <code>atr_sl_multiplier</code>, <code>rr_ratio</code>, <code>max_spread_to_sl_pct</code>) দিয়ে তৈরি।
+          </p>
+          <p class="text-indigo-950 leading-relaxed">
+            যখন তোমার নতুন স্ট্র্যাটেজিতে ভিন্ন ইনপুট থাকবে (যেমন <code>rsi_period</code>, <code>bb_std</code>), তখন <strong>শুধু একবার</strong> নিচের ৪টি ফাইলে Step 4 ফর্মটাকে <code>m.config_schema.fields</code> থেকে ডায়নামিক রেন্ডার করে নিলে ভবিষ্যতে কোনো স্ট্র্যাটেজির জন্যই আর ফ্রন্টএন্ড ছুঁতে হবে না:
+          </p>
+          <ol class="list-decimal pl-4 space-y-1 font-mono text-[11px] text-indigo-950">
+            <li>Quant_Algo_Client/public/pages/backtest.php (Step 4 pane)</li>
+            <li>Quant_Algo_Client/public/assets/backtest.js (applyStrategyBlueprint + collectWizardPayload)</li>
+            <li>Quant_Algo_Client/public/pages/algo-clients.php (Step 4 pane)</li>
+            <li>Quant_Algo_Client/public/assets/algo_clients.js (applyStratBp + collectWizardPayload)</li>
+          </ol>
+          <p class="text-indigo-800 pt-1"><em>(নিচের Prompt 1 দিলিই এজেন্ট এই ডায়নামিক আপগ্রেড + স্ট্র্যাটেজি কানেকশন পুরোটা নিজে করে দেবে!)</em></p>
+        </div>
+      </div>
+
+      <!-- End-to-End Deploy & Run Commands -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-slate-800">ডেস্কটপ পুশ &rarr; ল্যাপটপ VPS পুল &rarr; লাইভ রান চেকলিস্ট</span>
+          <button type="button" data-copy-target="code-deploy-steps" class="copy-btn px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700">Copy Commands</button>
+        </div>
+        <pre id="code-deploy-steps" class="rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono overflow-x-auto leading-relaxed"># ১. Desktop PC থেকে রিসার্চ ও স্ট্র্যাটেজি পুশ করো:
+cd C:\Users\Administrator\Documents\VPS-Quantitative-research
+git add quant/strategy_development/ quant/strategies/
+git commit -m "feat(strategy): add &lt;strategy_id&gt; research notebook and production module"
+git push origin main
+
+# ২. (যদি ফ্রন্টএন্ড আপডেট থাকে) Quant_Algo_Client পুশ করলে GitHub Actions FTPS অটো-ডেপ্লয় করবে:
+cd C:\Users\Administrator\Documents\Quant_Algo_Client
+git add public/
+git commit -m "feat(ui): support dynamic strategy schema fields in Backtest &amp; Algo Wizards"
+git push origin main
+
+# ৩. Laptop VPS (C:\mt5-vps)-এ নতুন স্ট্র্যাটেজি পুল ও সার্ভিস রিস্টার্ট:
+cd C:\mt5-vps
+git pull origin main
+# এরপর চলমান Python API / Sentinel রিস্টার্ট করলেই ৩ সেকেন্ডের মধ্যে trade.ponnostack.shop/strategies-এ নতুন স্ট্র্যাটেজি চলে আসবে!</pre>
+      </div>
+    </section>
+
+    <!-- ==================== MASTER PROMPTS ==================== -->
+    <section id="prompts" class="space-y-6">
+      <div class="bg-indigo-950 text-white rounded-2xl p-5 sm:p-6 shadow-sm">
+        <span class="inline-flex items-center px-2.5 py-0.5 rounded-md bg-indigo-500/30 border border-indigo-400/40 text-[11px] font-mono font-bold text-indigo-200">COPY-PASTE MASTER PROMPTS</span>
+        <h2 class="text-lg sm:text-xl font-extrabold mt-1.5">ল্যাপটপ এজেন্ট প্রম্পট এবং ChatGPT (Free) মাস্টার প্রম্পট</h2>
+        <p class="text-xs sm:text-sm text-indigo-200 mt-1 leading-relaxed">
+          কখনো লিমিট শেষ হয়ে গেলে বা ল্যাপটপে সরাসরি কাজ করাতে চাইলে নিচের প্রম্পট দুটি কপি করে পেস্ট করলেই যেকোনো AI ১০০% তোমার আর্কিটেকচার বুঝে নির্ভুল কোড দেবে।
+        </p>
+      </div>
+
+      <!-- PROMPT 1: LAPTOP / CODING AGENT PROMPT -->
+      <div class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100">
+          <div>
+            <span class="text-[11px] font-mono font-bold uppercase text-emerald-700">Prompt 1 — For Laptop VPS / AI Coding Agent</span>
+            <h3 class="text-base font-extrabold text-slate-900 mt-0.5">ল্যাপটপে পুল, ডায়নামিক উইজার্ড আপগ্রেড ও স্ট্র্যাটেজি ইন্টিগ্রেশন প্রম্পট</h3>
+            <p class="text-xs text-slate-500">নতুন স্ট্র্যাটেজি ব্যাকএন্ড ও ফ্রন্টএন্ডে নিখুঁতভাবে যুক্ত করতে বা ল্যাপটপ এজেন্টকে কাজ বুঝিয়ে দিতে এই প্রম্পটটি কপি করে দাও:</p>
+          </div>
+          <button type="button" data-copy-target="prompt-laptop" class="copy-btn px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white shadow-sm shrink-0">Copy Laptop Prompt</button>
+        </div>
+        <pre id="prompt-laptop" class="rounded-xl bg-slate-50 border border-slate-200 p-4 text-xs font-mono text-slate-800 whitespace-pre-wrap leading-relaxed max-h-[460px] overflow-y-auto">You are working on my production 4-Pillar Quantitative MT5 Platform consisting of two repositories:
+1. Backend + MT5 Engine Repo: `VPS-Quantitative-research` (Laptop path: `C:\mt5-vps`, Desktop path: `C:\Users\Administrator\Documents\VPS-Quantitative-research`)
+2. Frontend + Cloud PHP API Repo: `Quant_Algo_Client` (`PUBLIC` repo — NEVER commit secrets/credentials; auto-deploys `./public/` via GitHub Actions FTPS to `https://trade.ponnostack.shop`)
+
+### STRICT NON-NEGOTIABLE ARCHITECTURE &amp; DOMAIN RULES:
+- Backend follows strict 4-file modular Python MVC (`models/`, `services/`, `controllers/`, `routes/`). NEVER break `core/router_registry.py` or `main.py`.
+- All 3 companion Quant Pillars are LOCKED and must NEVER be altered when adding a strategy:
+  1) `quant/risk_management_model/four_step_dynamic_risk_model.py` (Default: `allocated_capital=200.0`, `profit_target=400.0`, `terminal_floor=0.0`, 4 Profit + 4 DD steps `$20/$15/$10/$5`, 16-loss survival, open-risk deduction).
+  2) `quant/position_sizing/universal_position_sizer.py` (`[target_risk - 2, target_risk]`, highest valid lot &lt;= target_risk, `RISK_RANGE_NOT_MATCHED` alert).
+  3) `quant/daily_drawdown/daily_trade_safeguard.py` (`03:00 AM BDT` reset, `max_trades_daily=6`, `max_daily_losses=4`, `WR &gt;= 40%` after `5` trades).
+- Live Engine Hard Rules: `1 Asset = 1 Active Algo`, unique `magic_number` isolation, Option A Pause/Stop, zero-repaint closed-candle evaluation (`df.iloc[-2]` ONLY — never `iloc[-1]`).
+- UI Rules: 100% Pure Light Mode Tailwind CSS (`#F8FAFC` / `#FFFFFF`), 12-hour AM/PM BDT time format everywhere, preserve all existing DOM IDs.
+
+### YOUR TASK:
+1. Inspect `quant/strategies/` and verify our new strategy module exports `MODEL_ID`, `DISPLAY_NAME`, `DESCRIPTION`, `DEFAULT_CONFIG`, `CONFIG_SCHEMA`, and `MODEL_CLASS` implementing:
+   - `evaluate_latest(raw_df, bid, ask)` on `df.iloc[-2]`
+   - `get_live_supervision(raw_df, bid, ask, digits, timeframe_seconds, max_bars=90)` returning `headline`, `state_label`, `waiting_for`, `live_sl_dist`, `spread_check`, `strategy_checks`, and 90-bar `price_chart` (`times`, `close`, `overlays`).
+2. Check warmup calculation in `quant/engine/backtest_engine.py` and `quant/engine/live_algo_engine.py`: ensure warmup uses `getattr(strategy, "min_warmup_bars", 55)` (falling back safely if not set) so strategies with any indicator period work seamlessly without breaking `ema_trend_pullback_atr`.
+3. In `Quant_Algo_Client`, make Step 4 (Strategy Parameters) in BOTH Wizards (`public/pages/backtest.php` + `public/assets/backtest.js` AND `public/pages/algo-clients.php` + `public/assets/algo_clients.js`) dynamically render inputs from the selected strategy's `config_schema.fields` (and collect/validate them dynamically into `strategy_config`, keeping `rr_ratio` synced with `risk_config.rr_ratio`).
+4. Run `python -c "from quant.strategies import list_strategies, create_strategy; print(list_strategies())"` and `node --check` on all JS files, bump asset cache version `?v=` in `public/index.php`, and report verification results before/after pushing.</pre>
+      </div>
+
+      <!-- PROMPT 2: CHATGPT FREE MASTER PROMPT -->
+      <div class="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-5 sm:p-6 space-y-3">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100">
+          <div>
+            <span class="text-[11px] font-mono font-bold uppercase text-indigo-600">Prompt 2 — For ChatGPT (Free) / Any External AI</span>
+            <h3 class="text-base font-extrabold text-slate-900 mt-0.5">ChatGPT-কে পুরো সিস্টেম বুঝিয়ে নতুন Notebook + Python Strategy তৈরি করানোর প্রম্পট</h3>
+            <p class="text-xs text-slate-500">কখনো আমার লিমিট শেষ হলে এই পুরো প্রম্পটটা কপি করে ChatGPT-তে পেস্ট করবে — শুধু একদম নিচে <code>[এখানে তোমার স্ট্র্যাটেজির আইডিয়া লেখো]</code> অংশটুকু পূরণ করবে!</p>
+          </div>
+          <button type="button" data-copy-target="prompt-chatgpt" class="copy-btn px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-xs font-bold text-white shadow-sm shrink-0">Copy ChatGPT Prompt</button>
+        </div>
+        <pre id="prompt-chatgpt" class="rounded-xl bg-slate-50 border border-slate-200 p-4 text-xs font-mono text-slate-800 whitespace-pre-wrap leading-relaxed max-h-[520px] overflow-y-auto">আমি একটি কাস্টম 4-Pillar MetaTrader 5 Quantitative Trading Platform ব্যবহার করি। আমাকে বাংলায় সহজভাবে গাইড করবে এবং আমার কোডবেসের ১০০% হুবহু ফরম্যাটে (১) Research Jupyter Notebook কোড এবং (২) Production Python Strategy ফাইল তৈরি করে দেবে।
+
+### আমার প্ল্যাটফর্মের লকড আর্কিটেকচার (এগুলো কখনো ভাঙা যাবে না):
+1. **Repo Root (`VPS-Quantitative-research`):**
+   - Research Notebook path: `quant/strategy_development/&lt;strategy_id&gt;/01_&lt;strategy_id&gt;.ipynb`
+   - Production Strategy path: `quant/strategies/&lt;strategy_id&gt;.py`
+   - Lab Helper (`quant/lab_env.py`) functions:
+     `from quant.lab_env import setup_quant_lab, connect_mt5, get_symbol_spec, get_ohlcv, get_ohlcv_range, get_tick`
+2. **বাকি ৩টি লকড পিলার (স্ট্র্যাটেজি নিজে কখনো লট বা ব্যালেন্স হিসাব করবে না):**
+   - `from quant.risk_management_model.four_step_dynamic_risk_model import FourStepDynamicRiskModel`
+     (Default: Allocated Capital = `$200`, Profit Target = `$400`, Terminal Floor = `$0`, 4 Profit &amp; 4 DD steps `$20 / $15 / $10 / $5`, 16 losses survival)
+   - `from quant.position_sizing.universal_position_sizer import UniversalPositionSizer`
+     (`sizer.calculate(target_risk, entry_price, sl_price, symbol_spec)` -&gt; `[target_risk - 2, target_risk]` ব্যান্ডে সর্বোচ্চ বৈধ লট)
+   - `from quant.daily_drawdown.daily_trade_safeguard import DailyTradeSafeguard`
+     (`03:00 AM BDT` রিসেট, দিনে সর্বোচ্চ ৬ ট্রেড, ৪ লস, ৫ ট্রেডের পর ৪০% Win Rate গার্ড)
+3. **স্ট্র্যাটেজির বাধ্যতামূলক নিয়ম (Zero-Repaint Contract):**
+   - সিগন্যাল সবসময় **সর্বশেষ ক্লোজড ক্যান্ডেল `d.iloc[-2]`** থেকে বের করতে হবে। কখনোই রানিং ক্যান্ডেল `iloc[-1]` দিয়ে সিগন্যাল দেওয়া যাবে না।
+   - স্ট্র্যাটেজিতে অবশ্যই `rr_ratio` (default `1.5`) এবং `max_spread_to_sl_pct` (default `0.15`, অর্থাৎ স্প্রেড যদি SL দূরত্বের ১৫%-এর বেশি হয় তবে ট্রেড স্কিপ করে `SPREAD_TOO_HIGH` রিজন দেবে) থাকতে হবে।
+   - প্রোডাকশন ফাইল `quant/strategies/&lt;strategy_id&gt;.py`-এ অবশ্যই নিচের এক্সপোর্টগুলো থাকতে হবে যাতে `quant/strategies/__init__.py` অটো-ডিসকভার করতে পারে:
+     - `MODEL_ID` (str, snake_case)
+     - `DISPLAY_NAME` (str)
+     - `DESCRIPTION` (str)
+     - `DEFAULT_CONFIG` (dict — অবশ্যই `rr_ratio` এবং `max_spread_to_sl_pct` সহ)
+     - `CONFIG_SCHEMA` (`{"fields": [{"key", "label", "type", "step", "min", "default", "help"}, ...]}`)
+     - `build_config(overrides=None)` ফাংশন
+     - `MODEL_CLASS` ক্লাস, যার ভেতরে থাকবে:
+       a) `min_warmup_bars` property
+       b) `compute_indicators(self, raw_df: pd.DataFrame) -&gt; pd.DataFrame`
+       c) `evaluate_latest(self, raw_df: pd.DataFrame, bid: float, ask: float) -&gt; Dict[str, Any]`
+          - HOLD হলে: `{"signal": "HOLD", "reason": "...", "indicators": {...}}`
+          - BUY/SELL হলে: `{"signal": "BUY"|"SELL", "entry_price": float, "sl_price": float, "tp_price": float, "sl_dist": float, "rr_ratio": float, "spread_pct_of_sl": float, "reason": "...", "indicators": {...}}` (BUY এন্ট্রি `ask`-এ, SELL এন্ট্রি `bid`-এ)
+       d) `get_live_supervision(self, raw_df, bid, ask, digits=2, timeframe_seconds=300, max_bars=90) -&gt; Dict[str, Any]`
+          - রিটার্ন করবে: `headline`, `state_label`, `waiting_for`, `trend`, `live_sl_dist`, `candle_time`, `spread_check` (`passed`, `label`, `spread`, `sl_dist`, `spread_pct_of_sl`, `max_pct`, `detail`), `strategy_checks` (`[{"label", "passed", "status": "YES"|"NO"|"WAIT", "detail"}]`), এবং ৯০ ক্যান্ডেলের `price_chart` (`times` unix int list, `close` float list যেখানে `closes[-1] = live_bid`, `live_bid`, `live_ask`, `digits`, `timeframe_seconds`, `overlays`: `[{"key", "label", "color", "values"}]`)।
+       e) `to_dict(self)` এবং `@classmethod from_dict(cls, data)`।
+
+### এখন আমার জন্য যা তৈরি করবে:
+1. প্রথমে স্ট্র্যাটেজিটির লজিক, কেন এটি কাজ করে এবং কোন মার্কেট কন্ডিশনে ভালো চলে তা সংক্ষেপে বাংলায় বলো।
+2. Jupyter Notebook (`quant/strategy_development/&lt;strategy_id&gt;/01_&lt;strategy_id&gt;.ipynb`)-এর জন্য সেল-বাই-সেল কপি-পেস্ট কোড দাও (লাইভ MT5 ডেটা লোড, ইন্ডিকেটর, ৪-পিলার ব্যাকটেস্ট সিমুলেশন ও ইকুইটি চার্ট সহ)।
+3. রিসার্চ পাস করলে সরাসরি প্রোডাকশনে বসানোর জন্য সম্পূর্ণ `quant/strategies/&lt;strategy_id&gt;.py` ফাইলটির পূর্ণ কোড দাও (কোনো জায়গা খালি বা `TODO` রাখবে না)।
+4. কোন কোন ফাইলে কী করব তার সংক্ষিপ্ত চেকলিস্ট দাও।
+
+### আমার স্ট্র্যাটেজি আইডিয়া:
+[এখানে তোমার স্ট্র্যাটেজির আইডিয়া বাংলায় বা ইংরেজিতে লেখো — যেমন: "RSI 14 এবং EMA 200 দিয়ে একটি স্ট্র্যাটেজি বানাও, যেখানে প্রাইস EMA 200 এর উপরে থাকলে এবং RSI 30 এর নিচে নেমে আবার 30 এর উপরে ক্লোজ দিলে BUY নেবে, আর SL হবে 1.5x ATR(14)"]</pre>
+      </div>
+    </section>
+
+    <footer class="text-center text-xs font-mono text-slate-400 py-4">
+      Quant Algo Personal VPS · 4-Pillar Strategy Development Manual · Pure Light-Mode Edition
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var toast = document.getElementById('copy-toast');
+      var toastText = document.getElementById('copy-toast-text');
+      var timer = null;
+
+      function showCopied(label) {
+        toastText.textContent = label || 'কপি করা হয়েছে!';
+        toast.classList.remove('hidden');
+        toast.classList.add('flex');
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          toast.classList.add('hidden');
+          toast.classList.remove('flex');
+        }, 2400);
+      }
+
+      document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-copy-target');
+          var el = document.getElementById(id);
+          if (!el) return;
+          var text = el.innerText || el.textContent || '';
+          var orig = btn.textContent;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              btn.textContent = '✓ Copied!';
+              showCopied('ক্লিপবোর্ডে কপি হয়েছে!');
+              setTimeout(function () { btn.textContent = orig; }, 1800);
+            });
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+            btn.textContent = '✓ Copied!';
+            showCopied('ক্লিপবোর্ডে কপি হয়েছে!');
+            setTimeout(function () { btn.textContent = orig; }, 1800);
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
