@@ -8,6 +8,7 @@ from core.logger import get_logger
 from models import vps_model
 from services.mt5_service import mt5_service
 from services.power_service import power_service
+from services.risk_model_service import risk_model_service
 
 logger = get_logger("services.sync_service")
 
@@ -126,6 +127,11 @@ class SyncService:
         }
         if symbols is not None:
             payload["symbols"] = symbols
+        if self._tick_count == 1 or (self._tick_count % 10 == 0):
+            try:
+                payload["risk_models"] = risk_model_service.list_models()
+            except Exception as exc:
+                logger.warning("Failed collecting risk_models metadata: %s", exc)
 
         sync_ok = False
         sync_error = None
